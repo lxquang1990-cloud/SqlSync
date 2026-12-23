@@ -27,7 +27,8 @@ builder.Logging.SetMinimumLevel(LogLevel.Warning);
 
 var app = builder.Build();
 app.UseDefaultFiles();
-app.UseStaticFiles();
+// no-cache = luôn hỏi lại server (ETag -> 304), để không dùng giao diện cũ sau khi nâng cấp
+app.UseStaticFiles(new StaticFileOptions { OnPrepareResponse = c => c.Context.Response.Headers.CacheControl = "no-cache" });
 
 string Safe(string s) => string.Concat((s ?? "db").Select(ch => char.IsLetterOrDigit(ch) || ch is '_' or '-' ? ch : '_'));
 string NewFile(string kind, string tgtDb, string ext = ".sql") => Path.Combine(outDir, $"{kind}_{Safe(tgtDb)}_{DateTime.Now:yyyyMMdd_HHmmss}{ext}");

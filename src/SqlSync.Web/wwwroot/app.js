@@ -36,14 +36,19 @@ const sideName = s => s === 'source' ? 'Source' : 'Target';
 function initConn(side) {
   const card = SIDES[side], body = $('.conn-body', card);
   body.appendChild($('#tplConn').content.cloneNode(true));
-  const dl = document.createElement('datalist'); dl.id = 'dl-' + side; body.appendChild(dl);
-  $('[data-f=database]', body).setAttribute('list', dl.id);
+  initDbList(side, body);
   $$('.seg button', body).forEach(b => b.addEventListener('click', () => { setKind(side, b.dataset.k); saveConns(); }));
   $('[data-f=auth]', body).addEventListener('change', () => applyAuth(side));
   $('[data-act=cs]', body).addEventListener('click', e => { e.preventDefault(); $('.cs', body).classList.toggle('hidden'); });
   $('[data-act=test]', body).addEventListener('click', () => testConn(side));
   $('[data-act=dbs]', body).addEventListener('click', e => { e.preventDefault(); loadDbs(side); });
-  $('[data-act=snaps]', body).addEventListener('click', e => { e.preventDefault(); loadSnapshots(); });
+  $('[data-act=snaps]', body).addEventListener('click', async e => {
+    e.preventDefault(); const btn = e.currentTarget;
+    const n = await busy(btn, () => loadSnapshots(true)); if (n != null) toast(`Đã tải lại: ${n} snapshot`);
+  });
+  // danh sách và ô đường dẫn loại trừ nhau, nếu không đường dẫn cũ sẽ luôn được ưu tiên
+  $('[data-f=snapList]', body).addEventListener('change', e => { if (e.target.value) $('[data-f=snapPath]', body).value = ''; });
+  $('[data-f=snapPath]', body).addEventListener('input', e => { if (e.target.value.trim()) $('[data-f=snapList]', body).value = ''; });
   $('[data-act=snapshot]', body).addEventListener('click', () => takeSnapshot(side));
   $('[data-act=export]', body).addEventListener('click', () => exportScripts(side));
   body.addEventListener('change', () => saveConns());
@@ -89,7 +94,8 @@ function setSpec(side, spec) {
   const k = spec.kind || 'db';
   if (k === 'snapshot' && spec.path) {
     const sel = $('[data-f=snapList]', card);
-    if ([...sel.options].some(o => o.value === spec.path)) sel.value = spec.path; else $('[data-f=snapPath]', card).value = spec.path;
+    const listed = [...sel.options].some(o => o.value === spec.path);
+    sel.value = listed ? spec.path : ''; $('[data-f=snapPath]', card).value = listed ? '' : spec.path;
   }
   if (k === 'scripts') $('[data-f=folder]', card).value = spec.path || '';
   setKind(side, k); applyAuth(side);
@@ -133,27 +139,67 @@ async function testConn(side) {
     else connStatus(side, '✗ ' + r.error, 'err');
   } catch (e) { connStatus(side, '✗ ' + e.message, 'err'); }
 }
+/** Chạy fn trong lúc nút hiện trạng thái đang tải; bỏ qua nếu đang chạy. */
+async function busy(btn, fn) {
+  if (btn.disabled) return null;
+  btn.disabled = true; btn.classList.add('spin');
+  try { return await fn(); } finally { btn.disabled = false; btn.classList.remove('spin'); }
+}
+/* Danh sách database tự vẽ: <datalist> của trình duyệt chỉ hiện mục khớp với giá trị đang có trong ô,
+   nên khi ô đã có tên database thì tải lại danh sách trông như không có tác dụng. */
+const DBL = { source: { all: [], at: -1 }, target: { all: [], at: -1 } };
+function initDbList(side, body) {
+  const inp = $('[data-f=database]', body), box = document.createElement('div');
+  box.className = 'dblist hidden'; box.setAttribute('role', 'listbox'); box.id = 'dblist-' + side;
+  inp.parentElement.appendChild(box);
+  inp.setAttribute('role', 'combobox'); inp.setAttribute('aria-controls', box.id); inp.setAttribute('aria-expanded', 'false'); inp.autocomplete = 'off';
+  inp.addEventListener('input', () => { if (DBL[side].all.length) showDbs(side, inp.value); });
+  inp.addEventListener('keydown', e => {
+    const open = !box.classList.contains('hidden'), items = $$('[role=option]', box);
+    if (e.key === 'ArrowDown' && !open && DBL[side].all.length) { e.preventDefault(); showDbs(side, ''); }
+    else if (open && items.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      const n = items.length; DBL[side].at = e.key === 'ArrowDown' ? (DBL[side].at + 1) % n : (DBL[side].at - 1 + n) % n;
+      items.forEach((x, i) => x.classList.toggle('on', i === DBL[side].at)); items[DBL[side].at].scrollIntoView({ block: 'nearest' });
+    }
+    else if (open && e.key === 'Enter' && items[DBL[side].at]) { e.preventDefault(); pickDb(side, items[DBL[side].at].textContent); }
+    else if (open && e.key === 'Escape') { e.stopPropagation(); hideDbs(side); }
+  });
+  inp.addEventListener('blur', () => hideDbs(side));
+  box.addEventListener('mousedown', e => e.preventDefault());   // giữ focus để ô không blur trước khi click
+  box.addEventListener('click', e => { e.preventDefault(); const o = e.target.closest('[role=option]'); if (o) pickDb(side, o.textContent); });
+}
+function showDbs(side, q) {
+  const inp = $('[data-f=database]', SIDES[side]), box = $('.dblist', SIDES[side]), f = q.trim().toLowerCase();
+  const list = DBL[side].all.filter(d => d.toLowerCase().includes(f)); DBL[side].at = -1;
+  box.innerHTML = list.map(d => `<div role="option" class="${d === inp.value ? 'cur' : ''}" aria-selected="${d === inp.value}">${esc(d)}</div>`).join('')
+    || '<div class="none">Không có database phù hợp</div>';
+  box.classList.remove('hidden'); inp.setAttribute('aria-expanded', 'true');
+}
+function hideDbs(side) { $('.dblist', SIDES[side]).classList.add('hidden'); $('[data-f=database]', SIDES[side]).setAttribute('aria-expanded', 'false'); }
+function pickDb(side, name) { $('[data-f=database]', SIDES[side]).value = name; hideDbs(side); saveConns(); }
 async function loadDbs(side) {
   connStatus(side, 'Đang tải danh sách database…');
   try {
-    const r = await api('/api/conn/databases', getConn(side));
+    const r = await busy($('[data-act=dbs]', SIDES[side]), () => api('/api/conn/databases', getConn(side)));
+    if (!r) return;
     if (!r.ok) { connStatus(side, '✗ ' + r.error, 'err'); return; }
-    $('#dl-' + side).innerHTML = r.databases.map(d => `<option value="${esc(d)}">`).join('');
-    connStatus(side, `✓ ${r.databases.length} database – chọn trong ô Database`, 'ok');
-    const inp = $('[data-f=database]', SIDES[side]); inp.focus();
-    if (inp.showPicker) try { inp.showPicker(); } catch { }
+    DBL[side].all = r.databases;
+    connStatus(side, `✓ ${r.databases.length} database`, 'ok');
+    $('[data-f=database]', SIDES[side]).focus(); showDbs(side, '');
   } catch (e) { connStatus(side, '✗ ' + e.message, 'err'); }
 }
-async function loadSnapshots() {
+async function loadSnapshots(report) {
   try {
     const list = await api('/api/snapshots');
     for (const side of ['source', 'target']) {
       const sel = $('[data-f=snapList]', SIDES[side]), cur = sel.value || (store.get('side.' + side) || {}).path;
       sel.innerHTML = '<option value="">— chọn snapshot đã lưu —</option>' + list.map(s =>
         `<option value="${esc(s.path)}">${esc(s.name)} · ${new Date(s.date).toLocaleString('vi-VN')}</option>`).join('');
-      if (cur && list.some(s => s.path === cur)) sel.value = cur;
+      if (cur && list.some(s => s.path === cur) && !$('[data-f=snapPath]', SIDES[side]).value.trim()) sel.value = cur;
     }
-  } catch { }
+    return list.length;
+  } catch (e) { if (report) toast('Không tải được danh sách snapshot: ' + e.message, true); return null; }
 }
 async function takeSnapshot(side) {
   const s = validSpec(side); if (!s) return;
@@ -324,7 +370,7 @@ async function loadTableList() {
   $('#tHint').textContent = 'Đang tải danh sách bảng…';
   try {
     const r = await api('/api/tables', { source, target });
-    if (!r.ok) { toast('Không tải được danh sách bảng: ' + r.error, true); return false; }
+    if (!r.ok) { $('#tHint').textContent = 'Tải lại không thành công.'; toast('Không tải được danh sách bảng: ' + r.error, true); return false; }
     TS.list = r.tables;
     $('#tSchema').innerHTML = '<option value="">Tất cả schema</option>' + [...new Set(r.tables.map(t => t.schema))].sort().map(x => `<option>${esc(x)}</option>`).join('');
     $('#tSchema').value = TS.schema;
@@ -333,7 +379,7 @@ async function loadTableList() {
     TS.draft = new Set([...TS.draft].filter(k => keys.has(k.toLowerCase())));
     $('#tHint').textContent = '';
     return true;
-  } catch (e) { toast(e.message, true); return false; }
+  } catch (e) { $('#tHint').textContent = 'Tải lại không thành công.'; toast(e.message, true); return false; }
 }
 function tMatch(t) {
   const q = TS.q.trim().toLowerCase();
@@ -393,7 +439,11 @@ $('#tAll').addEventListener('click', () => { (TS.list || []).filter(tMatch).forE
 $('#tNone').addEventListener('click', () => { (TS.list || []).filter(tMatch).forEach(t => TS.draft.delete(t.key)); renderTables(); });
 $('#tInvert').addEventListener('click', () => { (TS.list || []).filter(tMatch).forEach(t => TS.draft.has(t.key) ? TS.draft.delete(t.key) : TS.draft.add(t.key)); renderTables(); });
 $('#tHead').addEventListener('click', e => { (TS.list || []).filter(tMatch).forEach(t => e.target.checked ? TS.draft.add(t.key) : TS.draft.delete(t.key)); renderTables(); });
-$('#tReload').addEventListener('click', async () => { if (await loadTableList()) { TS.listFor = JSON.stringify([getSpec('source'), getSpec('target')]); renderTables(); } });
+$('#tReload').addEventListener('click', async e => {
+  if (!await busy(e.currentTarget, loadTableList)) return;
+  TS.listFor = JSON.stringify([getSpec('source'), getSpec('target')]); renderTables(); updateTableBadge();
+  $('#tHint').textContent = `Đã tải lại ${TS.list.length} bảng lúc ${new Date().toLocaleTimeString('vi-VN')}`;
+});
 $('#tClear').addEventListener('click', () => { TS.draft.clear(); renderTables(); });
 $('#tApply').addEventListener('click', () => {
   TS.sel = new Set(TS.draft); $('#mTables').classList.add('hidden');
@@ -450,6 +500,7 @@ async function compareSchema() {
   const source = validSpec('source'), target = validSpec('target');
   if (!source || !target) return;
   try {
+    TS.listFor = null;   // cấu trúc / số dòng có thể đã đổi: lần mở sau tải lại danh sách bảng
     const r = await runJob('So sánh cấu trúc', api('/api/schema/compare', { source, target, options: schemaOptions() }));
     const keep = S.res && S.res.compareId ? new Set(S.sel) : null;
     S.res = r; S.active = null;
@@ -652,6 +703,7 @@ async function compareData() {
   if (!source || !target) return;
   if (source.kind !== 'db' || target.kind !== 'db') { toast('So sánh dữ liệu cần Source và Target đều là Database.', true); return; }
   try {
+    TS.listFor = null;
     const r = await runJob('So sánh dữ liệu', api('/api/data/compare', { source, target, options: dataOptions() }));
     D.res = r; D.active = null; D.rowSel = {};
     D.sel = new Set(r.tables.filter(t => t.status === 'Different').map(t => t.key));

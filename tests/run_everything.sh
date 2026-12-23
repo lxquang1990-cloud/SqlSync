@@ -22,6 +22,7 @@ v4/reset_v4.sh >/dev/null; check "Rename, UDT, quyền, backup, rollback" "24 / 
 if [ -z "$SKIP_UI" ]; then
   fresh; check "UI: so sánh, wizard, project"  "errors: \[\]" node ui_compare.js
   fresh; check "UI: chọn bảng"                 "errors: \[\]" node ui_tables.js
+  fresh; check "UI: tải lại danh sách"          "bad: 0" node ui_reload.js
   fresh; python3 sync_schema.py >/dev/null
   check "UI: chọn dòng"                        "errors: \[\]" node ui_rows.js
 fi

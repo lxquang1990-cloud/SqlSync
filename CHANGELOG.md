@@ -2,6 +2,15 @@
 
 Dự án dùng [Semantic Versioning](https://semver.org/lang/vi/).
 
+## 4.2.1
+
+### Sửa lỗi
+- Nút ↻ cạnh ô Database chỉ hiện database trùng với tên đang có trong ô. Danh sách giờ luôn hiện đầy đủ, gõ để lọc, chọn được bằng bàn phím.
+- Danh sách bảng không cập nhật sau khi triển khai hoặc đồng bộ.
+- Sau khi F5, chọn snapshot khác trong danh sách không có tác dụng.
+- Trình duyệt có thể dùng giao diện cũ sau khi nâng cấp phiên bản.
+- Các nút tải lại giờ hiện trạng thái đang tải và kết quả.
+
 ## 4.2.0 – 2026-12-23
 
 Bản public đầu tiên.

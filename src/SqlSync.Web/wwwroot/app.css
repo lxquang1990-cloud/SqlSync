@@ -196,3 +196,15 @@ fieldset{min-width:0}fieldset select{width:100%;max-width:100%}.optgroups label.
 .rowtools input{width:220px}.rowtools select{padding:3px 6px}
 #rowGrid tr.unsel td{opacity:.45}#rowGrid tr.unsel td.c{opacity:1}
 #rowGrid tbody tr{cursor:pointer}
+/* danh sách database + trạng thái đang tải */
+.conn .inline{position:relative}
+.dblist{position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:30;max-height:260px;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 24px rgba(16,24,40,.18);padding:4px;color:var(--text);font-size:13px;font-weight:400}
+.dblist [role=option]{padding:6px 9px;border-radius:6px;cursor:pointer;overflow-wrap:anywhere}
+.dblist [role=option]:hover,.dblist [role=option].on{background:var(--line2)}
+.dblist .cur{font-weight:600;color:var(--primary)}
+.dblist .none{padding:6px 9px;color:var(--muted)}
+.spin{animation:spin .8s linear infinite;opacity:.7}
+.btn.spin{animation:pulse .8s ease-in-out infinite alternate}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes pulse{to{opacity:.35}}
+@media (prefers-reduced-motion:reduce){.spin,.btn.spin{animation:none}}
