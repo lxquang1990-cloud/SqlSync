@@ -1,0 +1,26 @@
+name: Báo lỗi
+description: So sánh sai, script lỗi, hoặc giao diện hỏng
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Đừng dán mật khẩu, connection string hoặc dữ liệu thật vào đây.
+  - type: textarea
+    id: what
+    attributes:
+      label: Chuyện gì đã xảy ra?
+      description: Kèm thông báo lỗi trong tab Nhật ký nếu có.
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes:
+      label: Cách tái hiện
+      description: DDL tối thiểu của Source và Target giúp tìm lỗi nhanh nhất.
+      render: sql
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: Phiên bản SqlSync và SQL Server
+      placeholder: SqlSync 4.2.0, SQL Server 2022
+    validations: { required: true }

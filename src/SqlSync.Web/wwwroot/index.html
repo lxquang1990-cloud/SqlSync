@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SqlSync – So sánh & đồng bộ SQL Server</title>
+<link rel="stylesheet" href="app.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%232563eb'/><path d='M9 11h10l-3-3M23 21H13l3 3' stroke='white' stroke-width='2.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">⇄</span>
+    <div><b>SqlSync</b><small>Schema & Data Compare cho Microsoft SQL Server</small></div>
+  </div>
+  <div class="projbar">
+    <span class="muted">Project</span>
+    <select id="projSelect"><option value="">— chưa lưu —</option></select>
+    <button class="btn ghost sm" id="btnProjOpen" title="Mở project đã chọn">Mở</button>
+    <button class="btn ghost sm" id="btnProjSave" title="Lưu kết nối + tùy chọn + bộ lọc">Lưu</button>
+    <button class="btn ghost sm" id="btnProjSaveAs">Lưu thành…</button>
+    <button class="btn ghost sm" id="btnProjDel" title="Xóa project">🗑</button>
+  </div>
+</header>
+
+<main>
+  <!-- ============ NGUỒN SO SÁNH ============ -->
+  <section class="conns">
+    <div class="conn card" id="conn-src" data-side="source">
+      <div class="conn-h"><span class="tag src">SOURCE</span><span class="hint">nguồn chuẩn</span><span class="status" data-f="status"></span></div>
+      <div class="conn-body"></div>
+    </div>
+    <button class="swap" id="btnSwap" title="Đảo chiều Source ↔ Target">⇄</button>
+    <div class="conn card" id="conn-tgt" data-side="target">
+      <div class="conn-h"><span class="tag tgt">TARGET</span><span class="hint">sẽ được cập nhật</span><span class="status" data-f="status"></span></div>
+      <div class="conn-body"></div>
+    </div>
+  </section>
+
+  <template id="tplConn">
+    <div class="seg" data-f="kind">
+      <button data-k="db" class="on">🗄 Database</button>
+      <button data-k="snapshot">📸 Snapshot</button>
+      <button data-k="scripts">📁 Thư mục script</button>
+    </div>
+    <div class="grid2">
+      <label class="full" data-kind="snapshot">File snapshot
+        <span class="inline"><select data-f="snapList"></select><button class="icon" data-act="snaps" title="Tải lại danh sách">↻</button></span>
+      </label>
+      <label class="full" data-kind="snapshot">hoặc đường dẫn file<input data-f="snapPath" placeholder="C:\snapshots\Prod_20260101.snp.json"></label>
+      <label class="full" data-kind="scripts">Thư mục script (source control)<input data-f="folder" placeholder="D:\repo\database"></label>
+      <div class="full kindnote" data-kind="scripts">SQL Server dùng để dựng <b>shadow database</b> tạm từ script (để trống Server = dùng kết nối phía bên kia):</div>
+      <label class="full" data-kind="db scripts">Server<input data-f="server" placeholder="vd: 10.0.0.5,1433 hoặc .\SQLEXPRESS"></label>
+      <label data-kind="db scripts">Xác thực
+        <select data-f="auth">
+          <option value="sql">SQL Server Authentication</option>
+          <option value="windows">Windows Authentication</option>
+          <option value="entra">Microsoft Entra (interactive)</option>
+        </select>
+      </label>
+      <label data-kind="db">Database
+        <span class="inline"><input data-f="database" placeholder="tên database"><button class="icon" data-act="dbs" title="Tải danh sách database">↻</button></span>
+      </label>
+      <label data-kind="db scripts" data-auth="sql entra">User<input data-f="user" autocomplete="off"></label>
+      <label data-kind="db scripts" data-auth="sql">Mật khẩu<input data-f="password" type="password" autocomplete="new-password"></label>
+      <div class="full checks" data-kind="db scripts">
+        <label class="chk"><input type="checkbox" data-f="encrypt"> Encrypt</label>
+        <label class="chk"><input type="checkbox" data-f="trustServerCertificate" checked> Trust server cert</label>
+        <label class="chk"><input type="checkbox" data-f="remember"> Ghi nhớ mật khẩu</label>
+        <a href="#" data-act="cs" class="lnk">Connection string</a>
+      </div>
+      <label class="full cs hidden" data-kind="db scripts">Connection string<textarea data-f="connectionString" rows="2" placeholder="Server=...;Database=...;User Id=...;Password=...;TrustServerCertificate=True"></textarea></label>
+      <div class="full row-end">
+        <button data-act="snapshot" class="btn ghost sm" title="Chụp lại cấu trúc hiện tại để audit / rollback / so sánh sau">📸 Lưu snapshot</button>
+        <button data-act="export" class="btn ghost sm" title="Xuất mỗi object thành 1 file .sql (đưa vào Git)">📁 Xuất ra thư mục script</button>
+        <button data-act="test" class="btn ghost sm">Kiểm tra kết nối</button>
+      </div>
+    </div>
+  </template>
+
+  <!-- ============ TABS ============ -->
+  <nav class="tabs">
+    <button class="tab active" data-tab="schema">1. Cấu trúc <small>(Schema Compare)</small></button>
+    <button class="tab" data-tab="data">2. Dữ liệu <small>(Data Compare)</small></button>
+    <button class="tab" data-tab="log">Nhật ký</button>
+  </nav>
+
+  <!-- ============ SCHEMA ============ -->
+  <section class="panel" id="tab-schema">
+    <div class="card toolbar">
+      <button class="btn primary" id="btnSchemaCompare">▶ So sánh cấu trúc</button>
+      <button class="btn ghost" data-toggle="pnlOptions">⚙ Tùy chọn <span class="cnt" id="optCount"></span></button>
+      <button class="btn ghost" data-pick-tables>▦ Bảng: <span class="tblsel">Tất cả</span></button>
+      <button class="btn ghost" data-toggle="pnlFilter">⧩ Bộ lọc <span class="cnt" id="filterCount"></span></button>
+      <span class="grow"></span>
+      <span class="reportbtns hidden" id="schemaReports">
+        <a class="btn ghost sm" id="repHtml" target="_blank">📄 Báo cáo HTML</a>
+        <a class="btn ghost sm" id="repXlsx">📊 Excel</a>
+      </span>
+    </div>
+
+    <div class="card panelbox hidden" id="pnlOptions">
+      <div class="optgroups">
+        <fieldset><legend>Bỏ qua khi so sánh</legend>
+          <label class="chk"><input type="checkbox" id="oIgnoreWhitespace" checked> Khoảng trắng trong code</label>
+          <label class="chk"><input type="checkbox" id="oIgnoreComments"> Comment trong code</label>
+          <label class="chk"><input type="checkbox" id="oIgnoreCase"> Hoa/thường trong code</label>
+          <label class="chk"><input type="checkbox" id="oIgnoreCollation"> Collation</label>
+          <label class="chk"><input type="checkbox" id="oIgnoreColumnOrder" checked> Thứ tự cột</label>
+          <label class="chk"><input type="checkbox" id="oIgnoreIdentitySeed" checked> IDENTITY seed</label>
+          <label class="chk"><input type="checkbox" id="oIgnoreConstraintNames"> Tên constraint (PK/UQ/FK/CHECK/DEFAULT)</label>
+          <label class="chk"><input type="checkbox" id="oIgnoreTriggerState"> Trạng thái enable/disable trigger</label>
+        </fieldset>
+        <fieldset><legend>Bỏ qua loại thành phần</legend>
+          <label class="chk"><input type="checkbox" id="oIgnoreIndexes"> Index (trừ PK/Unique)</label>
+          <label class="chk"><input type="checkbox" id="oIgnoreForeignKeys"> Foreign key</label>
+          <label class="chk"><input type="checkbox" id="oIgnoreChecks"> Check constraint</label>
+        </fieldset>
+        <fieldset><legend>Đổi tên (giữ dữ liệu)</legend>
+          <label class="chk"><input type="checkbox" id="oDetectRenames" checked> Tự phát hiện đổi tên bảng / cột</label>
+          <label>Khai báo đổi tên (mỗi dòng 1 cặp)<textarea id="oRenameMap" rows="3" placeholder="dbo.KhachHang -> Customer&#10;dbo.Product.TenSP -> ProductName"></textarea></label>
+        </fieldset>
+        <fieldset><legend>Đối tượng mở rộng</legend>
+          <label class="chk"><input type="checkbox" id="oCompareUserTypes" checked> User-defined type / table type</label>
+          <label class="chk"><input type="checkbox" id="oCompareExtendedProperties" checked> Extended property (MS_Description…)</label>
+          <label class="chk"><input type="checkbox" id="oComparePermissions"> Quyền GRANT / DENY</label>
+          <label class="chk"><input type="checkbox" id="oCompareUsersRoles"> User / Role</label>
+          <label class="chk"><input type="checkbox" id="oPreservePermissions" checked> Giữ quyền &amp; mô tả khi object bị tạo lại</label>
+        </fieldset>
+        <fieldset><legend>Triển khai</legend>
+          <label>Backup trước khi triển khai
+            <select id="oBackupBeforeDeploy">
+              <option value="snapshot">Snapshot cấu trúc (khuyên dùng)</option>
+              <option value="full">BACKUP DATABASE đầy đủ (COPY_ONLY)</option>
+              <option value="none">Không backup</option>
+            </select></label>
+          <label class="chk"><input type="checkbox" id="oGenerateRollback" checked> Sinh script rollback</label>
+          <label class="chk"><input type="checkbox" id="oIncludeDependencies" checked> Tự thêm đối tượng phụ thuộc</label>
+          <label class="chk"><input type="checkbox" id="oNoCheckNewConstraints"> FK/CHECK mới tạo WITH NOCHECK</label>
+          <label class="chk"><input type="checkbox" id="oRefreshViews" checked> sp_refreshview view bị ảnh hưởng</label>
+        </fieldset>
+      </div>
+      <div class="row-end" style="margin-top:8px"><span class="muted small grow">Mặc định đã là cấu hình khuyến nghị (an toàn, giữ dữ liệu).</span><button class="btn ghost sm" id="btnOptDefault">Khôi phục mặc định</button></div>
+    </div>
+
+    <div class="card panelbox hidden" id="pnlFilter">
+      <div class="filtergrid">
+        <div>
+          <div class="lbl">Loại đối tượng</div>
+          <div class="typechecks" id="fTypes"></div>
+        </div>
+        <label>Chỉ các schema (mỗi dòng 1 schema)<textarea id="fIncSchemas" rows="3" placeholder="dbo&#10;sales"></textarea></label>
+        <label>Bỏ qua schema<textarea id="fExcSchemas" rows="3" placeholder="audit&#10;tmp"></textarea></label>
+        <label>Chỉ đối tượng khớp (wildcard * ?)<textarea id="fInclude" rows="3" placeholder="dbo.Order*&#10;sales.*"></textarea></label>
+        <label>Bỏ qua đối tượng khớp<textarea id="fExclude" rows="3" placeholder="*_bak&#10;dbo.tmp_*&#10;*.sysdiagrams"></textarea></label>
+      </div>
+      <div class="muted small">Bộ lọc áp dụng cho cả so sánh cấu trúc và dữ liệu. Mẫu không có dấu chấm sẽ so khớp theo tên (bỏ qua schema).</div>
+    </div>
+
+    <div id="schemaResult" class="hidden">
+      <div class="summary" id="schemaSummary"></div>
+      <div class="card">
+        <div class="filters">
+          <input id="schemaSearch" placeholder="🔍 Tìm theo tên…">
+          <select id="schemaTypeFilter"><option value="">Tất cả loại</option></select>
+          <label class="chk"><input type="checkbox" id="showIdentical"> Hiện đối tượng giống nhau</label>
+          <span class="grow"></span>
+          <button class="btn ghost sm" id="btnExpandAll">Mở/đóng nhóm</button>
+        </div>
+        <div class="tablewrap"><table class="grid" id="schemaGrid">
+          <thead><tr><th class="c"></th><th>Loại</th><th>Đối tượng (Source)</th><th class="arrow"></th><th>Đối tượng (Target)</th><th>Khi triển khai</th><th>Ghi chú</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </div>
+      <div class="card detail hidden" id="schemaDetail"></div>
+      <div class="actionbar">
+        <span id="schemaSel"></span>
+        <button class="btn ghost" id="btnSchemaScript">Lưu / xem script</button>
+        <button class="btn danger" id="btnSchemaDeploy">Xem lại & triển khai ▸</button>
+      </div>
+    </div>
+    <div class="empty" id="schemaEmpty">
+      <div class="big">⇄</div>
+      Chọn <b>Source</b> và <b>Target</b> (database, snapshot hoặc thư mục script) rồi bấm <b>So sánh cấu trúc</b>.
+    </div>
+  </section>
+
+  <!-- ============ DATA ============ -->
+  <section class="panel hidden" id="tab-data">
+    <div class="card toolbar">
+      <button class="btn primary" id="btnDataCompare">▶ So sánh dữ liệu</button>
+      <button class="btn ghost" data-pick-tables>▦ Bảng: <span class="tblsel">Tất cả</span></button>
+      <div class="opts">
+        <label class="chk"><input type="checkbox" id="dInsert" checked> INSERT dòng thiếu</label>
+        <label class="chk"><input type="checkbox" id="dUpdate" checked> UPDATE dòng khác</label>
+        <label class="chk"><input type="checkbox" id="dDelete" checked> DELETE dòng thừa</label>
+        <label class="chk"><input type="checkbox" id="dDisableFk" checked> Tạm tắt FK</label>
+        <label class="chk"><input type="checkbox" id="dDisableTrg" checked> Tạm tắt trigger</label>
+        <label class="chk"><input type="checkbox" id="dReseed" checked> Đồng bộ IDENTITY</label>
+        <label class="chk">Batch <input type="number" id="dBatch" value="500" min="1" class="num"></label>
+        <label class="chk">Áp dụng bằng
+          <select id="dApplyMode"><option value="bulk">SqlBulkCopy + set-based (nhanh)</option><option value="script">Script từng câu lệnh</option></select></label>
+        <label class="chk"><input type="checkbox" id="dRollback" checked> Sinh script rollback</label>
+      </div>
+      <span class="grow"></span>
+      <span class="reportbtns hidden" id="dataReports">
+        <a class="btn ghost sm" id="drepHtml" target="_blank">📄 HTML</a>
+        <a class="btn ghost sm" id="drepXlsx">📊 Excel</a>
+      </span>
+    </div>
+    <div class="note">💡 Cần Source và Target là <b>Database</b>. Nên đồng bộ <b>cấu trúc</b> trước. Khóa so sánh: Primary Key → Unique index → tự chọn; bảng không có khóa so sánh toàn dòng. Bộ lọc ở tab Cấu trúc cũng áp dụng ở đây.</div>
+
+    <div id="dataResult" class="hidden">
+      <div class="summary" id="dataSummary"></div>
+      <div class="card">
+        <div class="filters">
+          <input id="dataSearch" placeholder="🔍 Tìm bảng…">
+          <div class="chips" id="dataStatusFilter"></div>
+        </div>
+        <div class="tablewrap"><table class="grid" id="dataGrid">
+          <thead><tr><th class="c"><input type="checkbox" id="dataAll"></th><th>Bảng</th><th>Khóa</th><th class="r">Dòng Source</th><th class="r">Dòng Target</th><th class="r">Giống</th><th class="r">Khác</th><th class="r">Chỉ Source</th><th class="r">Chỉ Target</th><th>Trạng thái</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </div>
+      <div class="card detail hidden" id="dataDetail"></div>
+      <div class="actionbar">
+        <span id="dataSel"></span>
+        <label class="chk"><input type="checkbox" id="dTx" checked> Chạy trong transaction</label>
+        <button class="btn ghost" id="btnDataScript">Lưu / xem script</button>
+        <button class="btn danger" id="btnDataSync">Đồng bộ dữ liệu vào Target</button>
+      </div>
+    </div>
+    <div class="empty" id="dataEmpty"><div class="big">▦</div>Bấm <b>So sánh dữ liệu</b> để so sánh từng bảng có ở cả hai database.</div>
+  </section>
+
+  <!-- ============ LOG ============ -->
+  <section class="panel hidden" id="tab-log">
+    <div class="card"><pre class="log" id="logAll"></pre></div>
+  </section>
+</main>
+
+<!-- ============ MODALS ============ -->
+<div class="modal hidden" id="mProgress">
+  <div class="box">
+    <h3 id="pTitle">Đang xử lý…</h3>
+    <div class="bar"><i id="pBar"></i></div>
+    <div class="pmsg" id="pMsg"></div>
+    <pre class="log small" id="pLog"></pre>
+    <div class="row-end"><button class="btn ghost" id="pCancel">Hủy</button></div>
+  </div>
+</div>
+
+<div class="modal hidden" id="mScript">
+  <div class="box wide">
+    <div class="mh"><h3 id="sTitle">Script đồng bộ</h3><span class="muted" id="sInfo"></span><button class="x" data-close>✕</button></div>
+    <pre class="code" id="sCode"></pre>
+    <div class="row-end">
+      <label class="chk"><input type="checkbox" id="sTx" checked> Chạy trong transaction</label>
+      <a class="btn ghost" id="sDownload" href="#">⬇ Tải file .sql</a>
+      <button class="btn ghost" id="sCopy">Copy</button>
+      <button class="btn danger" id="sRun">Thực thi trên Target</button>
+    </div>
+  </div>
+</div>
+
+<!-- Deployment wizard (Review) -->
+<div class="modal hidden" id="mDeploy">
+  <div class="box wide">
+    <div class="mh"><h3>Triển khai thay đổi cấu trúc</h3><span class="muted" id="wTarget"></span><button class="x" data-close>✕</button></div>
+    <div class="steps">
+      <button class="step on" data-step="1"><b>1</b> Đối tượng <span id="wCount"></span></button>
+      <button class="step" data-step="2"><b>2</b> Cảnh báo <span id="wWarnCount"></span></button>
+      <button class="step" data-step="3"><b>3</b> Script</button>
+    </div>
+    <div class="wbody">
+      <div data-pane="1"><div class="tablewrap tall"><table class="grid" id="wItems"><thead><tr><th>Hành động</th><th>Loại</th><th>Đối tượng</th><th>Ghi chú</th></tr></thead><tbody></tbody></table></div></div>
+      <div data-pane="2" class="hidden"><div id="wWarnings"></div></div>
+      <div data-pane="3" class="hidden"><pre class="code" id="wScript"></pre></div>
+    </div>
+    <div class="row-end">
+      <span class="muted grow" id="wHint"></span>
+      <label class="chk" id="wTxWrap"><input type="checkbox" id="wTx" checked> Transaction (lỗi → rollback)</label>
+      <a class="btn ghost" id="wDownload" href="#">⬇ Lưu script</a>
+      <button class="btn ghost" id="wNext">Tiếp ▸</button>
+      <button class="btn danger" id="wDeploy">Triển khai</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal hidden" id="mConfirm">
+  <div class="box">
+    <h3>Xác nhận thay đổi Target</h3>
+    <p id="cText"></p>
+    <p>Gõ <b id="cDb"></b> để xác nhận:</p>
+    <input id="cInput" autocomplete="off">
+    <div class="row-end"><button class="btn ghost" data-close>Hủy</button><button class="btn danger" id="cOk" disabled>Thực thi</button></div>
+  </div>
+</div>
+
+<div class="modal hidden" id="mPrompt">
+  <div class="box">
+    <h3 id="prTitle"></h3>
+    <p class="muted" id="prText"></p>
+    <input id="prInput" autocomplete="off">
+    <label class="chk hidden" id="prChkWrap"><input type="checkbox" id="prChk"> <span id="prChkLbl"></span></label>
+    <div class="row-end"><button class="btn ghost" data-close>Hủy</button><button class="btn primary" id="prOk">OK</button></div>
+  </div>
+</div>
+
+<!-- Chọn bảng để so sánh -->
+<div class="modal hidden" id="mTables">
+  <div class="box wide">
+    <div class="mh"><h3>Chọn bảng để so sánh</h3><span class="muted" id="tCount"></span><button class="x" data-close>✕</button></div>
+    <div class="filters tfilters">
+      <input id="tSearch" placeholder="🔍 Tìm bảng (vd: sales.Order, *log*)…">
+      <select id="tSchema"><option value="">Tất cả schema</option></select>
+      <div class="chips" id="tStatus"></div>
+      <label class="chk"><input type="checkbox" id="tHasRows"> Chỉ bảng có dữ liệu</label>
+      <label class="chk"><input type="checkbox" id="tSelOnly"> Chỉ bảng đã chọn</label>
+    </div>
+    <div class="row-end tactions">
+      <span class="muted small grow" id="tHint"></span>
+      <button class="btn ghost sm" id="tAll">Chọn tất cả (đang hiển thị)</button>
+      <button class="btn ghost sm" id="tNone">Bỏ chọn (đang hiển thị)</button>
+      <button class="btn ghost sm" id="tInvert">Đảo chọn</button>
+      <button class="btn ghost sm" id="tReload">↻ Tải lại</button>
+    </div>
+    <div class="tablewrap tall"><table class="grid" id="tGrid">
+      <thead><tr><th class="c"><input type="checkbox" id="tHead"></th><th>Bảng</th><th>Có ở</th><th class="r">Dòng Source</th><th class="r">Dòng Target</th><th class="r">Cột</th><th>Khóa</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <div class="row-end">
+      <span class="grow" id="tSelInfo"></span>
+      <button class="btn ghost" id="tClear">Không giới hạn (so sánh tất cả)</button>
+      <button class="btn primary" id="tApply">Áp dụng</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal hidden" id="mInfo">
+  <div class="box">
+    <h3 id="iTitle"></h3>
+    <div id="iBody"></div>
+    <div class="row-end"><button class="btn primary" data-close>Đóng</button></div>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

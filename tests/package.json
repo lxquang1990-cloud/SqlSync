@@ -1,0 +1,6 @@
+{
+  "name": "sqlsync-tests",
+  "private": true,
+  "description": "UI test (Playwright) cho SqlSync",
+  "dependencies": { "playwright": "^1.48.0" }
+}

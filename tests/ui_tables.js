@@ -1,0 +1,34 @@
+const { chromium } = require('playwright');
+(async () => {
+  const b = await chromium.launch();
+  const p = await b.newPage({ viewport: { width: 1440, height: 1000 } });
+  const errs = []; p.on('pageerror', e => errs.push(e.message)); p.on('console', m => m.type()==='error' && errs.push(m.text()));
+  const waitIdle = () => p.waitForFunction(() => document.querySelector('#mProgress').classList.contains('hidden'), null, { timeout: 90000 });
+  await p.goto('http://localhost:5080');
+  const fill = (side, f, v) => p.fill(`#conn-${side} [data-f=${f}]`, v);
+  await fill('src','server','localhost,14331'); await fill('src','user','sa'); await fill('src','password','Str0ng!Pass'); await fill('src','database','SalesSrc');
+  await fill('tgt','server','localhost,14332'); await fill('tgt','user','sa'); await fill('tgt','password','Str0ng!Pass'); await fill('tgt','database','SalesTgt');
+  await p.click('#tab-schema [data-pick-tables]');
+  await p.waitForSelector('#tGrid tbody tr[data-k]');
+  await p.fill('#tSearch', '*order*'); await p.waitForTimeout(200);
+  await p.click('#tAll');
+  await p.fill('#tSearch', ''); await p.click('#tGrid tbody tr[data-k="dbo.Customers"]');
+  await p.screenshot({ path: '/tmp/sqlsync/shots/tables_picker.png' });
+  console.log('info:', (await p.textContent('#tSelInfo')).trim());
+  await p.click('#tApply');
+  console.log('badge:', await p.textContent('#tab-schema .tblsel'));
+  await p.click('#btnSchemaCompare'); await waitIdle(); await p.waitForSelector('#schemaGrid tr.grp');
+  await p.check('#showIdentical');
+  const tables = await p.$$eval('#schemaGrid tbody tr[data-id^="Table:"]', r => r.map(x => x.dataset.id));
+  console.log('schema tables:', tables);
+  await p.click('.tab[data-tab=data]');
+  console.log('data badge:', await p.textContent('#tab-data .tblsel'));
+  await p.click('#btnDataCompare'); await waitIdle(); await p.waitForSelector('#dataGrid tbody tr[data-k]');
+  console.log('data tables:', await p.$$eval('#dataGrid tbody tr[data-k]', r => r.map(x => x.dataset.k)));
+  await p.screenshot({ path: '/tmp/sqlsync/shots/tables_data.png', fullPage: false });
+  // reload page -> selection persisted
+  await p.reload(); await p.waitForTimeout(800);
+  console.log('after reload badge:', await p.textContent('#tab-schema .tblsel'));
+  console.log('errors:', errs);
+  await b.close();
+})();

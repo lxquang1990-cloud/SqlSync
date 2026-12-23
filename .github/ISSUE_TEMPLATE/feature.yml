@@ -1,0 +1,13 @@
+name: Đề xuất tính năng
+description: Gợi ý một cải tiến
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Bạn đang gặp khó khăn gì?
+    validations: { required: true }
+  - type: textarea
+    id: idea
+    attributes:
+      label: Bạn mong SqlSync làm gì?

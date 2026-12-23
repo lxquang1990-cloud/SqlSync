@@ -1,0 +1,17 @@
+# Build
+bin/
+obj/
+publish/
+*.user
+.vs/
+.idea/
+
+# Script, rollback, snapshot, project do SqlSync sinh ra (có thể chứa dữ liệu thật)
+output/
+
+# Test
+node_modules/
+package-lock.json
+__pycache__/
+
+.DS_Store
