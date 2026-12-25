@@ -5,7 +5,7 @@ namespace SqlSync.Core;
 /// <summary>Đọc metadata (catalog views) của 1 database SQL Server thành DbModel.</summary>
 public static class SchemaReader
 {
-    const string UserTableFilter = "t.is_ms_shipped = 0 AND t.name <> 'sysdiagrams'";
+    const string UserTableFilterBase = "t.is_ms_shipped = 0 AND t.name <> 'sysdiagrams'";
 
     public static async Task<DbModel> ReadAsync(ConnInfo ci, CancellationToken ct, Action<string> log = null)
     {
@@ -25,6 +25,14 @@ public static class SchemaReader
 
         await Q(cn, "SELECT name FROM sys.schemas WHERE schema_id BETWEEN 5 AND 16383 ORDER BY name",
             r => m.Schemas.Add(S(r, 0)), ct);
+
+        // cột catalog chỉ có ở phiên bản mới
+        var cat = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await Q(cn, @"SELECT OBJECT_NAME(object_id) + '.' + name FROM sys.all_columns
+            WHERE object_id IN (OBJECT_ID('sys.tables'), OBJECT_ID('sys.columns'), OBJECT_ID('sys.periods'), OBJECT_ID('sys.security_predicates'), OBJECT_ID('sys.masked_columns'))", r => cat.Add(S(r, 0)), ct);
+        bool temporal = cat.Contains("tables.temporal_type");
+        // bảng lịch sử do SQL Server quản lý: không phải bảng độc lập
+        var UserTableFilter = UserTableFilterBase + (temporal ? " AND t.temporal_type <> 1" : "");
 
         var byId = new Dictionary<int, TableDef>();
         await Q(cn, $@"SELECT t.object_id, s.name, t.name,
@@ -65,18 +73,22 @@ public static class SchemaReader
 
         var idx = new Dictionary<(int, int), IndexDef>();
         await Q(cn, $@"SELECT i.object_id, i.index_id, i.name, i.type_desc, i.is_unique, i.is_primary_key,
-                i.is_unique_constraint, i.filter_definition, i.ignore_dup_key, ISNULL(kc.is_system_named, 0)
+                i.is_unique_constraint, i.filter_definition, i.ignore_dup_key, ISNULL(kc.is_system_named, 0),
+                i.is_disabled, i.fill_factor, xp.name, xi.secondary_type_desc
             FROM sys.indexes i
+            LEFT JOIN sys.xml_indexes xi ON xi.object_id = i.object_id AND xi.index_id = i.index_id
+            LEFT JOIN sys.xml_indexes xp ON xp.object_id = xi.object_id AND xp.index_id = xi.using_xml_index_id
             JOIN sys.tables t ON t.object_id = i.object_id
             LEFT JOIN sys.key_constraints kc ON kc.parent_object_id = i.object_id AND kc.unique_index_id = i.index_id AND kc.type IN ('PK','UQ')
-            WHERE {UserTableFilter} AND i.type IN (1,2,5,6) AND i.is_hypothetical = 0
+            WHERE {UserTableFilter} AND i.type IN (1,2,3,5,6) AND i.is_hypothetical = 0
             ORDER BY i.object_id, i.index_id", r =>
         {
             if (!byId.TryGetValue(r.GetInt32(0), out var t)) return;
             var ix = new IndexDef
             {
                 Name = S(r, 2), TypeDesc = S(r, 3).Replace('_', ' '), IsUnique = r.GetBoolean(4), IsPrimaryKey = r.GetBoolean(5),
-                IsUniqueConstraint = r.GetBoolean(6), Filter = S(r, 7), IgnoreDupKey = r.GetBoolean(8), IsSystemNamed = r.GetBoolean(9)
+                IsUniqueConstraint = r.GetBoolean(6), Filter = S(r, 7), IgnoreDupKey = r.GetBoolean(8), IsSystemNamed = r.GetBoolean(9),
+                IsDisabled = r.GetBoolean(10), FillFactor = r.GetByte(11), XmlPrimary = S(r, 12), XmlKind = S(r, 13)
             };
             t.Indexes.Add(ix); idx[(r.GetInt32(0), r.GetInt32(1))] = ix;
         }, ct);
@@ -94,6 +106,7 @@ public static class SchemaReader
             {
                 if (ix.TypeDesc.StartsWith("NONCLUSTERED")) ix.KeyColumns.Add(new IndexCol { Name = name });
             }
+            else if (ix.IsXml) { if (ix.KeyColumns.Count == 0) ix.KeyColumns.Add(new IndexCol { Name = name }); }
             else if (r.GetBoolean(5)) ix.Included.Add(name);
             else if (r.GetByte(3) > 0) ix.KeyColumns.Add(new IndexCol { Name = name, Descending = r.GetBoolean(4) });
             // key_ordinal = 0 & không included: cột partition -> bỏ qua
@@ -109,17 +122,17 @@ public static class SchemaReader
             t.Defaults.Add(new DefaultDef { Column = S(r, 1), Name = S(r, 2), Definition = S(r, 3), IsSystemNamed = r.GetBoolean(4) });
         }, ct);
 
-        await Q(cn, $@"SELECT k.parent_object_id, k.name, k.definition, k.is_system_named, k.is_disabled
+        await Q(cn, $@"SELECT k.parent_object_id, k.name, k.definition, k.is_system_named, k.is_disabled, k.is_not_trusted
             FROM sys.check_constraints k JOIN sys.tables t ON t.object_id = k.parent_object_id
             WHERE {UserTableFilter}", r =>
         {
             if (!byId.TryGetValue(r.GetInt32(0), out var t)) return;
-            t.Checks.Add(new CheckDef { Name = S(r, 1), Definition = S(r, 2), IsSystemNamed = r.GetBoolean(3), IsDisabled = r.GetBoolean(4) });
+            t.Checks.Add(new CheckDef { Name = S(r, 1), Definition = S(r, 2), IsSystemNamed = r.GetBoolean(3), IsDisabled = r.GetBoolean(4), IsNotTrusted = r.GetBoolean(5) });
         }, ct);
 
         var fks = new Dictionary<int, ForeignKeyDef>();
         await Q(cn, $@"SELECT f.object_id, f.parent_object_id, f.name, f.is_system_named, rs.name, rt.name,
-                f.delete_referential_action_desc, f.update_referential_action_desc, f.is_disabled, f.is_not_for_replication
+                f.delete_referential_action_desc, f.update_referential_action_desc, f.is_disabled, f.is_not_for_replication, f.is_not_trusted
             FROM sys.foreign_keys f
             JOIN sys.tables t ON t.object_id = f.parent_object_id
             JOIN sys.tables rt ON rt.object_id = f.referenced_object_id
@@ -130,7 +143,7 @@ public static class SchemaReader
             var fk = new ForeignKeyDef
             {
                 Name = S(r, 2), IsSystemNamed = r.GetBoolean(3), Schema = t.Schema, Table = t.Name, RefSchema = S(r, 4), RefTable = S(r, 5),
-                OnDelete = S(r, 6), OnUpdate = S(r, 7), IsDisabled = r.GetBoolean(8), NotForReplication = r.GetBoolean(9)
+                OnDelete = S(r, 6), OnUpdate = S(r, 7), IsDisabled = r.GetBoolean(8), NotForReplication = r.GetBoolean(9), IsNotTrusted = r.GetBoolean(10)
             };
             t.ForeignKeys.Add(fk); fks[r.GetInt32(0)] = fk;
         }, ct);
@@ -164,19 +177,30 @@ public static class SchemaReader
                 IsSchemaBound = !r.IsDBNull(7) && r.GetBoolean(7), ParentSchema = S(r, 8), ParentName = S(r, 9),
                 IsDisabled = r.GetBoolean(10)
             };
+            Ddl.FixModuleName(md);
             m.Modules[md.Key] = md;
             if (md.Type == "V") viewById[r.GetInt32(11)] = md;
         }, ct);
 
+        // DDL trigger mức database
+        await Q(cn, @"SELECT t.name, m.definition, m.uses_ansi_nulls, m.uses_quoted_identifier, t.is_disabled
+            FROM sys.triggers t JOIN sys.sql_modules m ON m.object_id = t.object_id WHERE t.parent_class = 0 AND t.is_ms_shipped = 0", r =>
+        {
+            var md = new ModuleDef { Schema = "DATABASE", Name = S(r, 0), Type = "DT", TypeDesc = "DDL_TRIGGER", Definition = S(r, 1),
+                AnsiNulls = !r.IsDBNull(2) && r.GetBoolean(2), QuotedIdentifier = !r.IsDBNull(3) && r.GetBoolean(3), IsDisabled = r.GetBoolean(4) };
+            Ddl.FixModuleName(md);
+            m.Modules[md.Key] = md;
+        }, ct);
+
         // Index trên view (indexed view)
         var vidx = new Dictionary<(int, int), IndexDef>();
-        await Q(cn, @"SELECT i.object_id, i.index_id, i.name, i.type_desc, i.is_unique, i.filter_definition, i.ignore_dup_key
+        await Q(cn, @"SELECT i.object_id, i.index_id, i.name, i.type_desc, i.is_unique, i.filter_definition, i.ignore_dup_key, i.is_disabled, i.fill_factor
             FROM sys.indexes i JOIN sys.views v ON v.object_id = i.object_id
             WHERE v.is_ms_shipped = 0 AND i.type IN (1,2,5,6) AND i.is_hypothetical = 0
             ORDER BY i.object_id, i.index_id", r =>
         {
             if (!viewById.TryGetValue(r.GetInt32(0), out var v)) return;
-            var ix = new IndexDef { Name = S(r, 2), TypeDesc = S(r, 3).Replace('_', ' '), IsUnique = r.GetBoolean(4), Filter = S(r, 5), IgnoreDupKey = r.GetBoolean(6) };
+            var ix = new IndexDef { Name = S(r, 2), TypeDesc = S(r, 3).Replace('_', ' '), IsUnique = r.GetBoolean(4), Filter = S(r, 5), IgnoreDupKey = r.GetBoolean(6), IsDisabled = r.GetBoolean(7), FillFactor = r.GetByte(8) };
             v.Indexes.Add(ix); vidx[(r.GetInt32(0), r.GetInt32(1))] = ix;
         }, ct);
         if (vidx.Count > 0)
@@ -223,10 +247,94 @@ public static class SchemaReader
             m.Synonyms[Keys.Of(sy.Schema, sy.Name)] = sy;
         }, ct);
 
+        await ReadStorageAsync(cn, m, byId, idx, vidx, cat, UserTableFilter, ct);
         await ReadExtrasAsync(cn, m, ct);
         log?.Invoke($"  {m.ServerName}/{m.Database}: {m.UserTypes.Count} user type, {m.ExtProps.Count} extended property, {m.Principals.Count} user/role, {m.Permissions.Count} quyền");
         log?.Invoke($"  {m.ServerName}/{m.Database}: {m.Tables.Count} bảng, {m.Modules.Count} module, {m.Sequences.Count} sequence, {m.Synonyms.Count} synonym");
         return m;
+    }
+
+    /// <summary>Nén dữ liệu, temporal, masking, mã hóa cột – và ghi nhận những thứ chưa hỗ trợ vào Notices.</summary>
+    static async Task ReadStorageAsync(SqlConnection cn, DbModel m, Dictionary<int, TableDef> byId, Dictionary<(int, int), IndexDef> idx,
+        Dictionary<(int, int), IndexDef> vidx, HashSet<string> cat, string filter, CancellationToken ct)
+    {
+        void N(string obj, string msg) => m.Notices.Add(new Notice { Object = obj, Message = msg });
+
+        await Q(cn, @"SELECT p.object_id, p.index_id, MIN(p.data_compression_desc), MAX(p.data_compression_desc)
+            FROM sys.partitions p JOIN sys.objects o ON o.object_id = p.object_id WHERE o.is_ms_shipped = 0 AND o.type IN ('U','V')
+            GROUP BY p.object_id, p.index_id HAVING MAX(p.data_compression) > 0", r =>
+        {
+            var c = S(r, 2); if (c != S(r, 3) || c is "NONE" or "COLUMNSTORE") return;   // mỗi partition một kiểu: không biểu diễn được
+            var k = (r.GetInt32(0), r.GetInt32(1));
+            if (k.Item2 == 0) { if (byId.TryGetValue(k.Item1, out var t)) t.Compression = c; }
+            else if (idx.TryGetValue(k, out var ix) || vidx.TryGetValue(k, out ix)) ix.Compression = c;
+        }, ct);
+
+        if (cat.Contains("tables.temporal_type"))
+        {
+            bool ret = cat.Contains("tables.history_retention_period");
+            await Q(cn, $@"SELECT t.object_id, SCHEMA_NAME(h.schema_id), h.name, sc.name, ec.name, {(ret ? "t.history_retention_period, t.history_retention_period_unit_desc" : "NULL, NULL")}
+                FROM sys.tables t JOIN sys.tables h ON h.object_id = t.history_table_id
+                JOIN sys.periods p ON p.object_id = t.object_id
+                JOIN sys.columns sc ON sc.object_id = t.object_id AND sc.column_id = p.start_column_id
+                JOIN sys.columns ec ON ec.object_id = t.object_id AND ec.column_id = p.end_column_id
+                WHERE t.temporal_type = 2", r =>
+            {
+                if (!byId.TryGetValue(r.GetInt32(0), out var t)) return;
+                t.IsTemporal = true; t.HistorySchema = S(r, 1); t.HistoryTable = S(r, 2); t.PeriodStart = S(r, 3); t.PeriodEnd = S(r, 4);
+                if (!r.IsDBNull(5) && r.GetInt32(5) > 0) t.Retention = $"{r.GetInt32(5)} {S(r, 6)}{(S(r, 6).EndsWith('S') ? "" : "S")}";
+            }, ct);
+            await Q(cn, $"SELECT c.object_id, c.name, c.generated_always_type, c.is_hidden FROM sys.columns c JOIN sys.tables t ON t.object_id = c.object_id WHERE {filter} AND c.generated_always_type IN (1,2)", r =>
+            {
+                if (byId.TryGetValue(r.GetInt32(0), out var t) && t.Col(S(r, 1)) is { } c) { c.GeneratedAlways = r.GetByte(2); c.IsHidden = r.GetBoolean(3); }
+            }, ct);
+        }
+        if (cat.Contains("columns.is_masked"))
+            await Q(cn, $@"SELECT c.object_id, c.name, c.masking_function,
+                    CASE WHEN ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'UNMASK'), 0) = 1
+                           OR ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(SCHEMA_NAME(t.schema_id)) + '.' + QUOTENAME(t.name), 'OBJECT', 'UNMASK', c.name, 'COLUMN'), 0) = 1 THEN 0 ELSE 1 END
+                FROM sys.masked_columns c JOIN sys.tables t ON t.object_id = c.object_id WHERE {filter}", r =>
+            {
+                if (byId.TryGetValue(r.GetInt32(0), out var t) && t.Col(S(r, 1)) is { } c) { c.MaskFunction = S(r, 2); c.MaskBlocked = r.GetInt32(3) == 1; }
+            }, ct);
+        if (cat.Contains("columns.encryption_type"))
+            await Q(cn, $"SELECT c.object_id, c.name FROM sys.columns c JOIN sys.tables t ON t.object_id = c.object_id WHERE {filter} AND c.encryption_type IS NOT NULL", r =>
+            {
+                if (!byId.TryGetValue(r.GetInt32(0), out var t) || t.Col(S(r, 1)) is not { } c) return;
+                c.IsEncrypted = true; N($"{t.Key}.{c.Name}", "Cột Always Encrypted: không so sánh được khóa mã hóa và dữ liệu.");
+            }, ct);
+        if (cat.Contains("security_predicates.target_object_id"))
+            await Q(cn, @"SELECT DISTINCT p.target_object_id FROM sys.security_predicates p JOIN sys.security_policies s ON s.object_id = p.object_id WHERE s.is_enabled = 1 AND p.predicate_type = 0", r =>
+            {
+                if (!byId.TryGetValue(r.GetInt32(0), out var t)) return;
+                t.HasRowSecurity = true; N(t.Key, "Có security policy (row-level security): policy không được so sánh.");
+            }, ct);
+
+        // ---- chưa hỗ trợ: chỉ báo
+        await Q(cn, $@"SELECT DISTINCT s.name, t.name, i.name, ds.name FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id JOIN sys.schemas s ON s.schema_id = t.schema_id
+            JOIN sys.data_spaces ds ON ds.data_space_id = i.data_space_id WHERE {filter} AND ds.type = 'PS'", r =>
+            N(Keys.Of(S(r, 0), S(r, 1)), $"Partition ({(r.IsDBNull(2) ? "heap" : S(r, 2))} trên scheme {S(r, 3)}): partition function / scheme không được so sánh, script tạo bảng không có partition."), ct);
+        await Q(cn, $@"SELECT s.name, t.name, i.type_desc, i.name FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id JOIN sys.schemas s ON s.schema_id = t.schema_id
+            WHERE {filter} AND i.type NOT IN (0,1,2,3,5,6)", r => N(Keys.Of(S(r, 0), S(r, 1)), $"Index {S(r, 3)} loại {S(r, 2)}: không được so sánh."), ct);
+        await Q(cn, @"SELECT SCHEMA_NAME(o.schema_id), o.name FROM sys.fulltext_indexes f JOIN sys.objects o ON o.object_id = f.object_id", r =>
+            N(Keys.Of(S(r, 0), S(r, 1)), "Full-text index: không được so sánh."), ct);
+        if (cat.Contains("tables.is_memory_optimized"))
+            await Q(cn, $"SELECT SCHEMA_NAME(t.schema_id), t.name FROM sys.tables t WHERE {filter} AND t.is_memory_optimized = 1", r =>
+                N(Keys.Of(S(r, 0), S(r, 1)), "Bảng memory-optimized: script sinh ra là bảng thường."), ct);
+        if (cat.Contains("tables.is_node"))
+            await Q(cn, $"SELECT SCHEMA_NAME(t.schema_id), t.name FROM sys.tables t WHERE {filter} AND (t.is_node = 1 OR t.is_edge = 1)", r =>
+                N(Keys.Of(S(r, 0), S(r, 1)), "Bảng graph (NODE / EDGE): script sinh ra là bảng thường."), ct);
+        if (cat.Contains("tables.is_external"))
+            await Q(cn, $"SELECT SCHEMA_NAME(t.schema_id), t.name FROM sys.tables t WHERE {filter} AND t.is_external = 1", r =>
+                N(Keys.Of(S(r, 0), S(r, 1)), "External table: script sinh ra là bảng thường."), ct);
+        await Q(cn, "SELECT SCHEMA_NAME(schema_id), name, type_desc FROM sys.objects WHERE is_ms_shipped = 0 AND type IN ('AF','PC','FS','FT','TA')", r =>
+            N(Keys.Of(S(r, 0), S(r, 1)), $"Đối tượng CLR ({S(r, 2)}): không được so sánh."), ct);
+        foreach (var md in m.Modules.Values.Where(x => x.Definition == null))
+            N(md.Key, "Module mã hóa (WITH ENCRYPTION) hoặc thiếu quyền VIEW DEFINITION: không đọc được nội dung nên không biết hai bên có khác nhau.");
+        foreach (var md in m.Modules.Values.Where(x => x.DefinitionName != null))
+            N(md.Key, $"Object đã đổi tên bằng sp_rename nhưng định nghĩa còn ghi {md.DefinitionName}. SqlSync dùng tên hiện tại khi sinh script.");
+        foreach (var f in m.Tables.Values.SelectMany(t => t.ForeignKeys).Where(f => f.IsNotTrusted && !f.IsDisabled))
+            N(f.TableKey, $"Foreign key {f.Name} đang bật nhưng untrusted (WITH NOCHECK): có thể có dòng mồ côi.");
     }
 
     /// <summary>Đọc user-defined type, extended property, quyền, user/role.</summary>

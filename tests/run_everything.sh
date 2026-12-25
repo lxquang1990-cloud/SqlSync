@@ -18,6 +18,7 @@ fresh; check "Schema + data, đảo chiều"       "data after: IDENTICAL" env S
 fresh; check "Snapshot, script folder, review, project, filter" "after folder deploy diffs: \[\]" python3 feat.py
 fresh; check "Lọc WHERE và chọn từng dòng (API)" "Customers after: ~ 2 \+ 1 - 1" python3 rows_api.py
 check "ERP: FK vòng, index, stored procedure (A/B/C)" "Kịch bản C" bash erp/run_all.sh
+check "Độ tin cậy: IDENTITY, drift, temporal, masking, sp_rename…" "RELIABILITY: ([0-9]+) / \1 đạt" python3 reliability.py
 v4/reset_v4.sh >/dev/null; check "Rename, UDT, quyền, backup, rollback" "24 / 24" python3 v4/v4_test.py
 if [ -z "$SKIP_UI" ]; then
   fresh; check "UI: so sánh, wizard, project"  "errors: \[\]" node ui_compare.js

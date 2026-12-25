@@ -32,7 +32,7 @@ public static class Ddl
         }
     }
 
-    public static string ColumnDefinition(ColumnDef c, CompareOptions o, bool includeIdentity = true)
+    public static string ColumnDefinition(ColumnDef c, CompareOptions o, bool includeIdentity = true, bool includeMask = true)
     {
         var sb = new StringBuilder(Q(c.Name));
         if (c.IsComputed)
@@ -44,6 +44,8 @@ public static class Ddl
         sb.Append(' ').Append(TypeOf(c));
         if (c.IsSparse) sb.Append(" SPARSE");
         if (c.Collation != null && !o.IgnoreCollation && string.IsNullOrEmpty(c.UserType)) sb.Append(" COLLATE ").Append(c.Collation);
+        if (c.MaskFunction != null && includeMask) sb.Append($" MASKED WITH (FUNCTION = '{c.MaskFunction.Replace("'", "''")}')");
+        if (c.GeneratedAlways > 0) sb.Append($" GENERATED ALWAYS AS ROW {(c.GeneratedAlways == 1 ? "START" : "END")}{(c.IsHidden ? " HIDDEN" : "")}");
         if (c.IsIdentity && includeIdentity) sb.Append($" IDENTITY({D(c.Seed)},{D(c.Increment)})");
         if (c.IsRowGuid) sb.Append(" ROWGUIDCOL");
         sb.Append(c.Nullable ? " NULL" : " NOT NULL");
@@ -55,7 +57,8 @@ public static class Ddl
     {
         if (c.IsComputed) return "AS " + Norm(c.ComputedDef) + (c.Persisted ? " P" : "") + (c.Persisted && !c.Nullable ? " NN" : "");
         return TypeOf(c) + "|" + (o.IgnoreCollation ? "" : c.Collation) + "|" + c.Nullable + "|" +
-               (c.IsIdentity ? $"I({c.Seed},{c.Increment})" : "") + "|" + c.IsRowGuid + "|" + c.IsSparse;
+               (c.IsIdentity ? $"I({c.Seed},{c.Increment})" : "") + "|" + c.IsRowGuid + "|" + c.IsSparse +
+               (c.GeneratedAlways > 0 ? $"|G{c.GeneratedAlways}{c.IsHidden}" : "");
     }
 
     static string Norm(string s) => s == null ? "" : Regex.Replace(s, @"\s+", " ").Trim();
@@ -66,27 +69,54 @@ public static class Ddl
     public static string IndexSig(IndexDef i) =>
         $"{(i.IsPrimaryKey ? "PK" : i.IsUniqueConstraint ? "UQ" : "IX")}|{i.TypeDesc}|{i.IsUnique}|{i.IgnoreDupKey}|" +
         string.Join(",", i.KeyColumns.Select(k => k.Name.ToLowerInvariant() + (k.Descending ? "-" : "+"))) + "|" +
-        string.Join(",", i.Included.Select(x => x.ToLowerInvariant()).OrderBy(x => x)) + "|" + Norm(i.Filter);
+        string.Join(",", i.Included.Select(x => x.ToLowerInvariant()).OrderBy(x => x)) + "|" + Norm(i.Filter) +
+        (i.IsXml ? $"|{i.XmlPrimary}|{i.XmlKind}".ToLowerInvariant() : "");
 
-    public static string CreateIndex(TableDef t, IndexDef i)
+    /// <summary>Tùy chọn lưu trữ: nén dữ liệu, fill factor (0 và 100 tương đương).</summary>
+    public static string StorageSig(IndexDef i) => $"{i.Compression}|{(i.FillFactor == 100 ? 0 : i.FillFactor)}";
+    static string IndexOptions(IndexDef i)
     {
+        var l = new List<string>();
+        if (i.IgnoreDupKey) l.Add("IGNORE_DUP_KEY = ON");
+        if (i.FillFactor is > 0 and < 100) l.Add($"FILLFACTOR = {i.FillFactor}");
+        if (i.Compression != null) l.Add($"DATA_COMPRESSION = {i.Compression}");
+        return l.Count == 0 ? "" : $" WITH ({string.Join(", ", l)})";
+    }
+    /// <summary>Đưa index đang có về đúng trạng thái disable / nén / fill factor mà không phải drop.</summary>
+    public static string AlterIndexState(TableDef t, IndexDef s, IndexDef cur)
+    {
+        if (s.IsDisabled) return $"ALTER INDEX {Q(cur.Name)} ON {t.FullName} DISABLE;";
+        var l = new List<string>();
+        if (!s.IsColumnstore) l.Add($"FILLFACTOR = {(s.FillFactor == 0 ? 100 : s.FillFactor)}");
+        l.Add($"DATA_COMPRESSION = {s.Compression ?? (s.IsColumnstore ? "COLUMNSTORE" : "NONE")}");
+        return $"ALTER INDEX {Q(cur.Name)} ON {t.FullName} REBUILD WITH ({string.Join(", ", l)});";
+    }
+
+    public static string CreateIndex(TableDef t, IndexDef i) =>
+        CreateIndexCore(t, i) + (i.IsDisabled && !i.IsSystemNamed ? $"\nALTER INDEX {Q(i.Name)} ON {t.FullName} DISABLE;" : "");
+
+    static string CreateIndexCore(TableDef t, IndexDef i)
+    {
+        if (i.IsXml)
+            return i.XmlPrimary == null ? $"CREATE PRIMARY XML INDEX {Q(i.Name)} ON {t.FullName} ({Q(i.KeyColumns[0].Name)});"
+                : $"CREATE XML INDEX {Q(i.Name)} ON {t.FullName} ({Q(i.KeyColumns[0].Name)}) USING XML INDEX {Q(i.XmlPrimary)} FOR {i.XmlKind};";
         if (i.IsConstraint)
         {
             var kind = i.IsPrimaryKey ? "PRIMARY KEY" : "UNIQUE";
             var name = i.IsSystemNamed ? "" : $"CONSTRAINT {Q(i.Name)} ";
-            var opts = i.IgnoreDupKey ? " WITH (IGNORE_DUP_KEY = ON)" : "";
+            var opts = IndexOptions(i);
             return $"ALTER TABLE {t.FullName} ADD {name}{kind} {i.TypeDesc} ({ColList(i.KeyColumns)}){opts};";
         }
         if (i.IsColumnstore)
         {
             var cols = i.KeyColumns.Count > 0 ? $" ({string.Join(", ", i.KeyColumns.Select(k => Q(k.Name)))})" : "";
             var where = string.IsNullOrEmpty(i.Filter) ? "" : $" WHERE {i.Filter}";
-            return $"CREATE {i.TypeDesc} INDEX {Q(i.Name)} ON {t.FullName}{cols}{where};";
+            return $"CREATE {i.TypeDesc} INDEX {Q(i.Name)} ON {t.FullName}{cols}{where}{IndexOptions(i)};";
         }
         var sb = new StringBuilder($"CREATE {(i.IsUnique ? "UNIQUE " : "")}{i.TypeDesc} INDEX {Q(i.Name)} ON {t.FullName} ({ColList(i.KeyColumns)})");
         if (i.Included.Count > 0) sb.Append($" INCLUDE ({string.Join(", ", i.Included.Select(Q))})");
         if (!string.IsNullOrEmpty(i.Filter)) sb.Append($" WHERE {i.Filter}");
-        if (i.IgnoreDupKey) sb.Append(" WITH (IGNORE_DUP_KEY = ON)");
+        sb.Append(IndexOptions(i));
         return sb.Append(';').ToString();
     }
 
@@ -97,7 +127,7 @@ public static class Ddl
     public static string AddCheck(TableDef t, CheckDef c, bool noCheck)
     {
         var name = c.IsSystemNamed ? "" : $"CONSTRAINT {Q(c.Name)} ";
-        var s = $"ALTER TABLE {t.FullName} WITH {(noCheck || c.IsDisabled ? "NOCHECK" : "CHECK")} ADD {name}CHECK {c.Definition};";
+        var s = $"ALTER TABLE {t.FullName} WITH {(noCheck || c.IsDisabled || c.IsNotTrusted ? "NOCHECK" : "CHECK")} ADD {name}CHECK {c.Definition};";
         if (c.IsDisabled && !c.IsSystemNamed) s += $"\nALTER TABLE {t.FullName} NOCHECK CONSTRAINT {Q(c.Name)};";
         return s;
     }
@@ -113,7 +143,7 @@ public static class Ddl
     public static string AddFk(ForeignKeyDef f, bool noCheck)
     {
         var name = f.IsSystemNamed ? "" : $"CONSTRAINT {Q(f.Name)} ";
-        var sb = new StringBuilder($"ALTER TABLE {Q(f.Schema)}.{Q(f.Table)} WITH {(noCheck || f.IsDisabled ? "NOCHECK" : "CHECK")} ADD {name}FOREIGN KEY ({string.Join(", ", f.Columns.Select(Q))}) REFERENCES {Q(f.RefSchema)}.{Q(f.RefTable)} ({string.Join(", ", f.RefColumns.Select(Q))})");
+        var sb = new StringBuilder($"ALTER TABLE {Q(f.Schema)}.{Q(f.Table)} WITH {(noCheck || f.IsDisabled || f.IsNotTrusted ? "NOCHECK" : "CHECK")} ADD {name}FOREIGN KEY ({string.Join(", ", f.Columns.Select(Q))}) REFERENCES {Q(f.RefSchema)}.{Q(f.RefTable)} ({string.Join(", ", f.RefColumns.Select(Q))})");
         if (f.OnDelete != null && f.OnDelete != "NO_ACTION") sb.Append(" ON DELETE ").Append(f.OnDelete.Replace('_', ' '));
         if (f.OnUpdate != null && f.OnUpdate != "NO_ACTION") sb.Append(" ON UPDATE ").Append(f.OnUpdate.Replace('_', ' '));
         if (f.NotForReplication) sb.Append(" NOT FOR REPLICATION");
@@ -136,21 +166,29 @@ public static class Ddl
             sb.Append("    ").Append(ColumnDefinition(c, o));
             var d = withDefaults ? t.DefaultFor(c.Name) : null;
             if (d != null) sb.Append(d.IsSystemNamed ? "" : $" CONSTRAINT {Q(d.Name)}").Append(" DEFAULT ").Append(d.Definition);
-            sb.Append(i < cols.Count - 1 ? ",\n" : "\n");
+            sb.Append(i < cols.Count - 1 || t.IsTemporal ? ",\n" : "\n");
         }
-        sb.Append(");");
+        if (t.IsTemporal) sb.Append($"    PERIOD FOR SYSTEM_TIME ({Q(t.PeriodStart)}, {Q(t.PeriodEnd)})\n");
+        sb.Append(')');
+        if (t.Compression != null) sb.Append($" WITH (DATA_COMPRESSION = {t.Compression})");
+        sb.Append(';');
         return sb.ToString();
     }
 
     public static IEnumerable<string> TableConstraints(TableDef t, bool noCheck, CompareOptions o = null)
     {
         foreach (var i in OrderIdx(t.Indexes.Where(i => i.IsConstraint || o == null || !o.IgnoreIndexes))) yield return CreateIndex(t, i);
-        if (o != null && o.IgnoreChecks) yield break;
-        foreach (var c in t.Checks.OrderBy(c => c.IsSystemNamed ? c.Definition : c.Name)) yield return AddCheck(t, c, noCheck);
+        if (o == null || !o.IgnoreChecks)
+            foreach (var c in t.Checks.OrderBy(c => c.IsSystemNamed ? c.Definition : c.Name)) yield return AddCheck(t, c, noCheck);
+        if (t.IsTemporal) yield return VersioningOn(t);   // cần PK trước
     }
 
+    public static string VersioningOn(TableDef t) =>
+        $"ALTER TABLE {t.FullName} SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = {t.HistoryFullName}{(t.Retention != null ? $", HISTORY_RETENTION_PERIOD = {t.Retention}" : "")}));";
+    public static string VersioningOff(TableDef t) => $"ALTER TABLE {t.FullName} SET (SYSTEM_VERSIONING = OFF);";
+
     public static IEnumerable<IndexDef> OrderIdx(IEnumerable<IndexDef> list) =>
-        list.OrderBy(i => i.IsPrimaryKey ? 0 : i.TypeDesc.StartsWith("CLUSTERED") ? 1 : i.IsUniqueConstraint ? 2 : 3)
+        list.OrderBy(i => i.IsPrimaryKey ? 0 : i.TypeDesc.StartsWith("CLUSTERED") ? 1 : i.IsUniqueConstraint ? 2 : !i.IsXml ? 3 : i.XmlPrimary == null ? 4 : 5)
             .ThenBy(i => i.IsSystemNamed ? IndexSig(i) : i.Name, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Script đầy đủ để hiển thị (so sánh trực quan) 1 bảng.</summary>
@@ -338,8 +376,9 @@ public static class Ddl
     }
 
     // ---------------- Index trên view
-    public static string ViewIndexSig(ModuleDef m) =>
-        string.Join(";", m.Indexes.Select(i => i.Name.ToLowerInvariant() + "=" + IndexSig(i)).OrderBy(x => x));
+    public static string ViewIndexSig(ModuleDef m, CompareOptions o) =>
+        string.Join(";", m.Indexes.Select(i => i.Name.ToLowerInvariant() + "=" + ViewIdxSig(i, o)).OrderBy(x => x));
+    public static string ViewIdxSig(IndexDef i, CompareOptions o) => IndexSig(i) + (i.IsDisabled ? "|DISABLED" : "") + (o.IgnoreStorage ? "" : "|" + StorageSig(i));
     public static IEnumerable<string> ViewIndexes(ModuleDef m, IEnumerable<IndexDef> list = null)
     {
         var holder = new TableDef { Schema = m.Schema, Name = m.Name };
@@ -355,8 +394,33 @@ public static class Ddl
     public static string ModuleBatch(ModuleDef m, string body) =>
         $"SET ANSI_NULLS {(m.AnsiNulls ? "ON" : "OFF")};\nSET QUOTED_IDENTIFIER {(m.QuotedIdentifier ? "ON" : "OFF")};\nGO\n{body.TrimEnd()}\nGO";
 
+    static readonly Regex HeaderRx = new(@"\G\s+(?:OR\s+ALTER\s+)?(?:PROCEDURE|PROC|VIEW|FUNCTION|TRIGGER)\b(?:\s|--[^\n]*\n|/\*[\s\S]*?\*/)*(?<name>(?:\[(?:[^\]]|\]\])+\]|""(?:[^""]|"""")+""|[\w@#$]+)(?:\s*\.\s*(?:\[(?:[^\]]|\]\])+\]|""(?:[^""]|"""")+""|[\w@#$]+)){0,2})", RegexOptions.IgnoreCase);
+    static readonly Regex PartRx = new(@"\[(?:[^\]]|\]\])+\]|""(?:[^""]|"""")+""|[\w@#$]+");
+
+    /// <summary>
+    /// sp_rename và ALTER SCHEMA không sửa sys.sql_modules: định nghĩa vẫn mang tên cũ, chạy lại sẽ tạo object sai tên.
+    /// Sửa tên trong phần CREATE ... cho đúng tên thật; phần còn lại giữ nguyên từng ký tự.
+    /// </summary>
+    public static void FixModuleName(ModuleDef m)
+    {
+        if (m.Definition == null) return;
+        var c = CreateKw.Match(m.Definition);
+        if (!c.Success) return;
+        var h = HeaderRx.Match(m.Definition, c.Groups[1].Index + c.Groups[1].Length);
+        if (!h.Success) return;
+        static string Un(string s) => s[0] == '[' ? s[1..^1].Replace("]]", "]") : s[0] == '"' ? s[1..^1].Replace("\"\"", "\"") : s;
+        var g = h.Groups["name"];
+        var parts = PartRx.Matches(g.Value).Select(x => Un(x.Value)).ToArray();
+        bool nameOk = string.Equals(parts[^1], m.Name, StringComparison.OrdinalIgnoreCase);
+        bool schemaOk = m.Type == "DT" || parts.Length < 2 || string.Equals(parts[^2], m.Schema, StringComparison.OrdinalIgnoreCase);
+        if (nameOk && schemaOk) return;
+        m.DefinitionName = g.Value;
+        m.Definition = m.Definition[..g.Index] + m.FullName + m.Definition[(g.Index + g.Length)..];
+    }
+
     public static string DropModule(ModuleDef m)
     {
+        if (m.Type == "DT") return $"DROP TRIGGER {m.FullName} ON DATABASE;";
         var kw = m.Type switch { "V" => "VIEW", "P" => "PROCEDURE", "TR" => "TRIGGER", _ => "FUNCTION" };
         return $"DROP {kw} {m.FullName};";
     }

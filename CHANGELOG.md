@@ -2,6 +2,25 @@
 
 Dự án dùng [Semantic Versioning](https://semver.org/lang/vi/).
 
+## 4.2.2
+
+Bản sửa độ tin cậy. Nên nâng cấp nếu đang dùng 4.2.1 trở về trước.
+
+### Sửa lỗi có thể làm hỏng dữ liệu hoặc báo sai
+- IDENTITY của Target bị đặt thấp hơn Id lớn nhất khi tắt DELETE, lọc dòng hoặc chọn từng dòng, khiến lần INSERT sau bị trùng khóa.
+- Target thay đổi sau lần so sánh bị ghi đè mà không báo. SqlSync giờ kiểm tra lại ngay trước khi ghi, dừng và hỏi.
+- Bảng không có khóa bị báo "Giống nhau" khi chỉ khác khoảng trắng cuối chuỗi hoặc số `float` từ chữ số thứ 16.
+- Object từng đổi tên bằng `sp_rename` hoặc chuyển schema được tạo ở Target với tên cũ.
+- Temporal table bị tạo thành bảng thường. Giờ so sánh và triển khai được cả SYSTEM_VERSIONING, bảng lịch sử, retention.
+- Tài khoản không có quyền UNMASK chép giá trị đã che đè lên dữ liệu thật.
+- Khóa so sánh tự chọn bị trùng làm mất dòng. Giờ báo lỗi.
+
+### Sửa lỗi khác
+- Target có dòng mồ côi ở foreign key untrusted không còn làm hỏng lần đồng bộ.
+- Bảng có `decimal` trên 28 chữ số, khóa `float` rất lớn, hoặc unique index có NULL giờ đồng bộ đúng.
+- So sánh thêm: nén dữ liệu, fill factor, index bị disable, XML index, data masking, DDL trigger.
+- Những thứ chưa hỗ trợ (partition, full-text, module mã hóa…) được liệt kê rõ thay vì im lặng bỏ qua.
+
 ## 4.2.1
 
 ### Sửa lỗi

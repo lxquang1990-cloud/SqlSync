@@ -110,6 +110,7 @@
           <label class="chk"><input type="checkbox" id="oIgnoreIdentitySeed" checked> IDENTITY seed</label>
           <label class="chk"><input type="checkbox" id="oIgnoreConstraintNames"> Tên constraint (PK/UQ/FK/CHECK/DEFAULT)</label>
           <label class="chk"><input type="checkbox" id="oIgnoreTriggerState"> Trạng thái enable/disable trigger</label>
+          <label class="chk"><input type="checkbox" id="oIgnoreStorage"> Nén dữ liệu, fill factor</label>
         </fieldset>
         <fieldset><legend>Bỏ qua loại thành phần</legend>
           <label class="chk"><input type="checkbox" id="oIgnoreIndexes"> Index (trừ PK/Unique)</label>
@@ -159,6 +160,7 @@
 
     <div id="schemaResult" class="hidden">
       <div class="summary" id="schemaSummary"></div>
+      <details class="card notices hidden" id="schemaNotices"><summary></summary><ul></ul></details>
       <div class="card">
         <div class="filters">
           <input id="schemaSearch" placeholder="🔍 Tìm theo tên…">
@@ -294,6 +296,15 @@
     <p>Gõ <b id="cDb"></b> để xác nhận:</p>
     <input id="cInput" autocomplete="off">
     <div class="row-end"><button class="btn ghost" data-close>Hủy</button><button class="btn danger" id="cOk" disabled>Thực thi</button></div>
+  </div>
+</div>
+
+<div class="modal hidden" id="mDrift">
+  <div class="box">
+    <div class="mh"><h3>Dữ liệu đã thay đổi sau lần so sánh</h3><button class="x" data-close>✕</button></div>
+    <p id="dfText"></p>
+    <div class="tablewrap" style="max-height:40vh"><table class="grid"><thead><tr><th>Đối tượng</th><th>Lúc so sánh</th><th>Hiện tại</th></tr></thead><tbody id="dfList"></tbody></table></div>
+    <div class="row-end"><button class="btn danger" id="dfForce">Vẫn chạy, ghi đè thay đổi mới</button><button class="btn primary" id="dfRe">So sánh lại</button></div>
   </div>
 </div>
 

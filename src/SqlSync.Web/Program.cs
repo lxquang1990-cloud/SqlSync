@@ -132,7 +132,7 @@ app.MapGet("/api/jobs/{id}", (string id, int? log, JobManager jm) =>
     if (j == null) return Results.NotFound();
     return Results.Ok(new
     {
-        j.Id, j.Kind, j.Status, j.Progress, j.Message, j.Error,
+        j.Id, j.Kind, j.Status, j.Progress, j.Message, j.Error, j.ErrorCode, j.ErrorData,
         log = j.LogSince(log ?? 0), logCount = j.LogCount,
         result = j.Status == "done" ? j.Result : null
     });
@@ -186,7 +186,7 @@ app.MapPost("/api/schema/compare", (SchemaCompareRequest req, JobManager jm, Ses
         st.SchemaSpecs[res.Id] = (req.Source, req.Target);
         var stats = res.Items.GroupBy(i => i.Status).ToDictionary(g => g.Key, g => g.Count());
         job.Log($"So sánh xong: {string.Join(", ", stats.Select(kv => kv.Key + "=" + kv.Value))}");
-        return new { compareId = res.Id, source = ModelInfo(src), target = ModelInfo(tgt), items = res.Items };
+        return new { compareId = res.Id, source = ModelInfo(src), target = ModelInfo(tgt), items = res.Items, notices = res.Notices };
     });
     return Results.Ok(new { jobId = job.Id });
 });
@@ -236,6 +236,7 @@ app.MapPost("/api/schema/deploy", (DeployRequest req, JobManager jm, SessionStor
                 foreach (var l in ScriptFolder.Deploy(res, ids, specs.Tgt.Path)) job.Log("  " + l);
                 return new { mode = "scripts", folder = specs.Tgt.Path };
             case "db":
+                if (!req.Force) await Drift.CheckSchemaAsync(res, ids, specs.Tgt.Conn, job, ct);
                 string path = req.File != null ? Path.Combine(outDir, Path.GetFileName(req.File)) : null;
                 if (path == null || !File.Exists(path))
                 {
@@ -284,6 +285,7 @@ app.MapPost("/api/execute", (ExecuteRequest req, JobManager jm, SessionStore st)
     if (target == null) return Results.BadRequest(new { error = "Target không phải database live – chỉ có thể lưu script." });
     var job = jm.Start("execute", async (job, ct) =>
     {
+        if (!req.Force && req.CompareId != null && st.Schema.TryGetValue(req.CompareId, out var sres)) await Drift.CheckSchemaAsync(sres, null, target, job, ct);
         job.Log($"Thực thi {Path.GetFileName(path)} trên {target.Display()}");
         var rows = await ScriptExecutor.ExecuteFileAsync(target, path, req.UseTransaction, job, ct);
         return new { rows };
@@ -358,7 +360,7 @@ app.MapPost("/api/data/apply", (DataScriptRequest req, JobManager jm, SessionSto
         var rb = res.Options.GenerateRollback ? NewFile("rollback_data", res.TargetModel.Database) : null;
         var path = NewFile("data_sync", res.TargetModel.Database);
         job.Log($"Chế độ: {(res.Options.ApplyMode == "script" ? "script" : "SqlBulkCopy cho INSERT")}{(rb != null ? " · có sinh script rollback" : "")}");
-        var rows = await DataComparer.ApplyAsync(res, req.Tables, path, rb, req.UseTransaction, job, ct);
+        var rows = await DataComparer.ApplyAsync(res, req.Tables, path, rb, req.UseTransaction, job, ct, req.Force);
         if (rb != null) job.Log($"Script rollback dữ liệu: {Path.GetFileName(rb)}");
         return new { file = Path.GetFileName(path), rows, rollback = rb == null ? null : Path.GetFileName(rb) };
     });
@@ -421,11 +423,11 @@ app.Run();
 record TablesRequest(SourceSpec Source, SourceSpec Target);
 record SchemaCompareRequest(SourceSpec Source, SourceSpec Target, CompareOptions Options);
 record SchemaScriptRequest(string CompareId, List<string> Ids);
-record DeployRequest(string CompareId, List<string> Ids, string File, bool UseTransaction = true, string Backup = null, bool? Rollback = null);
-record ExecuteRequest(string File, string CompareId, ConnInfo Target, bool UseTransaction = true);
+record DeployRequest(string CompareId, List<string> Ids, string File, bool UseTransaction = true, string Backup = null, bool? Rollback = null, bool Force = false);
+record ExecuteRequest(string File, string CompareId, ConnInfo Target, bool UseTransaction = true, bool Force = false);
 record DataCompareRequest(SourceSpec Source, SourceSpec Target, DataCompareOptions Options);
 record DataRecompareRequest(string CompareId, string Table, List<string> KeyColumns, string RowFilter = null);
 record DataRowsRequest(string CompareId, string Table, string Kind, string Q, int Offset, int Limit);
-record DataScriptRequest(string CompareId, List<string> Tables, DataCompareOptions Options, bool UseTransaction = true);
+record DataScriptRequest(string CompareId, List<string> Tables, DataCompareOptions Options, bool UseTransaction = true, bool Force = false);
 record SnapshotRequest(SourceSpec Source, string Path);
 record ExportRequest(SourceSpec Source, string Folder, bool Clean);

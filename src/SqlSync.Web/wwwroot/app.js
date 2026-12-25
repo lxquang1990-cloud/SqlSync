@@ -250,7 +250,7 @@ async function runJob(title, startPromise) {
       $('#pBar').style.width = Math.round((j.progress || 0) * 100) + '%';
       $('#pMsg').textContent = j.message || '';
       if (j.status === 'done') return j.result;
-      if (j.status === 'error') throw new Error(j.error);
+      if (j.status === 'error') throw Object.assign(new Error(j.error), { code: j.errorCode, data: j.errorData });
       if (j.status === 'cancelled') throw new Error('Đã hủy');
       await new Promise(r => setTimeout(r, 400));
     }
@@ -269,6 +269,25 @@ function confirmTarget(text, word) {
     $('#cOk').onclick = () => { m.classList.add('hidden'); resolve(true); };
     $$('[data-close]', m).forEach(b => b.onclick = () => { m.classList.add('hidden'); resolve(false); });
   });
+}
+/** Chạy thao tác ghi; nếu Target đã thay đổi sau lần so sánh thì hỏi: so sánh lại hay vẫn chạy. */
+async function runWrite(title, start, recompare) {
+  try { return await runJob(title, start(false)); }
+  catch (e) {
+    if (e.code !== 'drift') throw e;
+    const m = $('#mDrift');
+    $('#dfText').textContent = e.message;
+    $('#dfList').innerHTML = (e.data || []).map(x => `<tr><td class="nm">${esc(x.table)}</td><td>${esc(x.before)}</td><td>${esc(x.now)}</td></tr>`).join('');
+    m.classList.remove('hidden');
+    const act = await new Promise(res => {
+      $('#dfRe').onclick = () => res('re'); $('#dfForce').onclick = () => res('force');
+      $$('[data-close]', m).forEach(b => b.onclick = () => res(null));
+    });
+    m.classList.add('hidden');
+    if (act === 'force') return await runJob(title, start(true));
+    if (act === 're') await recompare();
+    return null;
+  }
 }
 function prompt2(title, text, value, chkLabel) {
   return new Promise(resolve => {
@@ -342,7 +361,8 @@ $('#sRun').addEventListener('click', async () => {
   if (!await confirmTarget(`Script <b>${esc(scriptCtx.file)}</b> sẽ được thực thi trên <b>Target ${esc(scriptCtx.targetLabel)}</b>.`, scriptCtx.targetDb)) return;
   $('#mScript').classList.add('hidden');
   try {
-    await runJob('Thực thi script trên Target', api('/api/execute', { file: scriptCtx.file, compareId: scriptCtx.compareId, useTransaction: $('#sTx').checked }));
+    const ctx = scriptCtx, tx = $('#sTx').checked;
+    if (!await runWrite('Thực thi script trên Target', force => api('/api/execute', { file: ctx.file, compareId: ctx.compareId, useTransaction: tx, force }), ctx.after)) return;
     toast('✓ Thực thi thành công – đang so sánh lại'); await scriptCtx.after?.();
   } catch (e) { toast('Thực thi lỗi: ' + e.message, true); }
 });
@@ -351,10 +371,10 @@ $('#sRun').addEventListener('click', async () => {
 const ST_LABEL = { Different: 'Khác nhau', OnlyInSource: 'Chỉ có ở Source', OnlyInTarget: 'Chỉ có ở Target', Identical: 'Giống nhau' };
 const ST_ARROW = { Different: '≠', OnlyInSource: '→', OnlyInTarget: '←', Identical: '=' };
 const ST_ACTION = { Identical: '—', Different: 'Sửa (ALTER)', OnlyInSource: 'Tạo (CREATE)', OnlyInTarget: 'Xóa (DROP)' };
-const TYPES = ['Table', 'View', 'Procedure', 'Function', 'Trigger', 'Sequence', 'Synonym', 'UserType', 'Schema', 'User', 'Role', 'Permission'];
+const TYPES = ['Table', 'View', 'Procedure', 'Function', 'Trigger', 'DdlTrigger', 'Sequence', 'Synonym', 'UserType', 'Schema', 'User', 'Role', 'Permission'];
 const OPTS = ['IgnoreCollation', 'IgnoreWhitespace', 'IgnoreCase', 'IgnoreComments', 'IgnoreColumnOrder', 'IgnoreIdentitySeed', 'IgnoreConstraintNames', 'IgnoreTriggerState',
   'IgnoreIndexes', 'IgnoreForeignKeys', 'IgnoreChecks', 'IncludeDependencies', 'NoCheckNewConstraints', 'RefreshViews',
-  'DetectRenames', 'CompareUserTypes', 'CompareExtendedProperties', 'ComparePermissions', 'CompareUsersRoles', 'PreservePermissions', 'GenerateRollback'];
+  'IgnoreStorage', 'DetectRenames', 'CompareUserTypes', 'CompareExtendedProperties', 'ComparePermissions', 'CompareUsersRoles', 'PreservePermissions', 'GenerateRollback'];
 const DEFAULT_ON = ['IgnoreWhitespace', 'IgnoreColumnOrder', 'IgnoreIdentitySeed', 'IncludeDependencies', 'RefreshViews',
   'DetectRenames', 'CompareUserTypes', 'CompareExtendedProperties', 'PreservePermissions', 'GenerateRollback'];
 const lc = k => k[0].toLowerCase() + k.slice(1);
@@ -533,6 +553,10 @@ function renderSchema() {
     <div class="stat s-add"><b>${cnt('OnlyInSource')}</b><span>Chỉ ở Source</span></div>
     <div class="stat s-del"><b>${cnt('OnlyInTarget')}</b><span>Chỉ ở Target</span></div>
     <div class="stat s-same"><b>${cnt('Identical')}</b><span>Giống nhau</span></div>`;
+  const nt = r.notices || [], box = $('#schemaNotices');
+  box.classList.toggle('hidden', !nt.length);
+  $('summary', box).textContent = `⚠ ${nt.length} điểm không được so sánh hoặc cần biết`;
+  $('ul', box).innerHTML = nt.map(n => `<li><span class="nm">${esc(n.object)}</span> <span class="muted">(${n.side === 'Both' ? 'cả hai bên' : n.side})</span> <span>${esc(n.message)}</span></li>`).join('');
   const items = visibleItems();
   let html = '';
   for (const st of ['Different', 'OnlyInSource', 'OnlyInTarget', 'Identical']) {
@@ -658,7 +682,8 @@ $('#wDeploy').addEventListener('click', async () => {
     (kind === 'db' && $('#wTx').checked ? '<br>Chạy trong transaction – lỗi sẽ rollback toàn bộ.' : ''), word)) return;
   $('#mDeploy').classList.add('hidden');
   try {
-    const dr = await runJob('Triển khai cấu trúc', api('/api/schema/deploy', { compareId: S.res.compareId, ids: W.finalIds, file: W.script?.file, useTransaction: $('#wTx').checked, backup: $('#oBackupBeforeDeploy').value, rollback: $('#oGenerateRollback').checked }));
+    const dr = await runWrite('Triển khai cấu trúc', force => api('/api/schema/deploy', { force, compareId: S.res.compareId, ids: W.finalIds, file: W.script?.file, useTransaction: $('#wTx').checked, backup: $('#oBackupBeforeDeploy').value, rollback: $('#oGenerateRollback').checked }), compareSchema);
+    if (!dr) return;
     showDone('✓ Triển khai cấu trúc thành công', dr);
     await compareSchema();
   } catch (e) { toast('Triển khai lỗi: ' + e.message, true); }
@@ -896,7 +921,8 @@ $('#btnDataSync').addEventListener('click', async () => {
     ${o.syncInserts ? `INSERT ${s('onlyInSource')}` : ''} ${o.syncUpdates ? `· UPDATE ${s('different')}` : ''} ${o.syncDeletes ? `· <span class="warn">DELETE ${s('onlyInTarget')}</span>` : ''} dòng.
     ${$('#dTx').checked ? '<br>Chạy trong transaction – lỗi sẽ rollback toàn bộ.' : ''}`, ctx.targetDb)) return;
   try {
-    const dr = await runJob('Đồng bộ dữ liệu', api('/api/data/apply', { compareId: D.res.compareId, tables: [...D.sel], options: o, useTransaction: $('#dTx').checked }));
+    const dr = await runWrite('Đồng bộ dữ liệu', force => api('/api/data/apply', { force, compareId: D.res.compareId, tables: [...D.sel], options: o, useTransaction: $('#dTx').checked }), compareData);
+    if (!dr) return;
     showDone('✓ Đồng bộ dữ liệu thành công', dr); await compareData();
   } catch (e) { toast('Đồng bộ lỗi: ' + e.message, true); }
 });

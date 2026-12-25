@@ -208,3 +208,6 @@ fieldset{min-width:0}fieldset select{width:100%;max-width:100%}.optgroups label.
 @keyframes spin{to{transform:rotate(360deg)}}
 @keyframes pulse{to{opacity:.35}}
 @media (prefers-reduced-motion:reduce){.spin,.btn.spin{animation:none}}
+.notices{padding:10px 14px;margin:0 0 12px;border-left:3px solid var(--diff)}
+.notices summary{cursor:pointer;font-weight:600;color:var(--diff)}
+.notices ul{margin:8px 0 0;padding-left:18px;max-height:30vh;overflow:auto;font-size:13px}.notices li{margin:4px 0}

@@ -39,8 +39,15 @@ internal sealed class RowFile : IDisposable
             case TimeSpan ts: _w.Write((byte)12); _w.Write(ts.Ticks); break;
             case Guid g: _w.Write((byte)13); _w.Write(g.ToByteArray()); break;
             case byte[] bytes: _w.Write((byte)14); _w.Write(bytes.Length); _w.Write(bytes); break;
+            case System.Data.SqlTypes.SqlDecimal sd: _w.Write((byte)15); _w.Write(sd.Precision); _w.Write(sd.Scale); _w.Write(sd.ToString()); break;
             default: _w.Write((byte)1); _w.Write(Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture)); break;
         }
+    }
+
+    static object ReadBig(BinaryReader r)
+    {
+        int p = r.ReadByte(), s = r.ReadByte();
+        return System.Data.SqlTypes.SqlDecimal.ConvertToPrecScale(System.Data.SqlTypes.SqlDecimal.Parse(r.ReadString()), p, s);
     }
 
     public void Dispose() { _w?.Dispose(); _w = null; }
@@ -72,6 +79,7 @@ internal sealed class RowFile : IDisposable
                     12 => new TimeSpan(r.ReadInt64()),
                     13 => new Guid(r.ReadBytes(16)),
                     14 => r.ReadBytes(r.ReadInt32()),
+                    15 => ReadBig(r),
                     _ => throw new InvalidDataException("RowFile hỏng")
                 };
             }

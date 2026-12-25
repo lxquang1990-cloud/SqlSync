@@ -19,6 +19,8 @@ public class CompareOptions
     public bool IgnoreChecks { get; set; }
     public bool IgnoreConstraintNames { get; set; }
     public bool IgnoreTriggerState { get; set; }
+    /// <summary>Bỏ qua nén dữ liệu và fill factor.</summary>
+    public bool IgnoreStorage { get; set; }
     public bool IncludeDependencies { get; set; } = true;
     // --- đổi tên
     /// <summary>Tự phát hiện đổi tên bảng/cột (giữ dữ liệu bằng sp_rename thay vì DROP + ADD).</summary>
@@ -124,10 +126,19 @@ public class TablePlan
     public List<DefaultDef> DropDef = new(), AddDef = new();
     public List<string> Details = new();
     public List<string> Warnings = new();
+    /// <summary>Index giữ nguyên định nghĩa, chỉ khác disable / nén / fill factor.</summary>
+    public List<(IndexDef S, IndexDef T)> IdxState = new();
+    public bool HeapCompression;
+    public List<(ColumnDef Col, bool Drop)> Mask = new();
+    /// <summary>on: thêm period + bật versioning | off: tắt versioning, bỏ period | set: đổi bảng lịch sử / retention.</summary>
+    public string Temporal;
+    /// <summary>Không thể tự động hóa an toàn: script bỏ qua bảng này.</summary>
+    public string Blocked;
     /// <summary>Cột đổi tên (sp_rename trong bước ALTER TABLE, sau khi drop CHECK/computed phụ thuộc).</summary>
     public List<RenameOp> ColRenames = new();
     public bool HasChanges => Rebuild || Add.Count + Drop.Count + Alter.Count + Recreate.Count + DropIdx.Count + AddIdx.Count
-                              + DropChk.Count + AddChk.Count + DropDef.Count + AddDef.Count > 0;
+                              + DropChk.Count + AddChk.Count + DropDef.Count + AddDef.Count
+                              + IdxState.Count + Mask.Count > 0 || HeapCompression || Temporal != null || Blocked != null;
 }
 
 public class SchemaCompareResult
@@ -142,6 +153,8 @@ public class SchemaCompareResult
     public Dictionary<string, ExtDiff> ExtDiffs { get; } = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Model Target thật (trước khi áp dụng đổi tên ảo).</summary>
     public DbModel RealTarget { get; set; }
+    /// <summary>Những thứ không được so sánh / cần biết.</summary>
+    public List<Notice> Notices { get; set; } = new();
 }
 
 public static partial class SchemaComparer
@@ -155,6 +168,8 @@ public static partial class SchemaComparer
         var realTgt = tgt;
         if (renames.Count > 0) tgt = ApplyVirtualRenames(tgt, renames);
         var res = new SchemaCompareResult { Source = src, Target = tgt, Options = o, Renames = renames, RealTarget = realTgt };
+        foreach (var g in src.Notices.Select(n => (n, side: "Source")).Concat(realTgt.Notices.Select(n => (n, side: "Target"))).GroupBy(x => (x.n.Object, x.n.Message)))
+            res.Notices.Add(new Notice { Object = g.Key.Object, Message = g.Key.Message, Side = g.Select(x => x.side).Distinct().Count() > 1 ? "Both" : g.First().side });
 
         // Schemas
         foreach (var s in src.Schemas.Union(tgt.Schemas, CI).OrderBy(x => x, CI))
@@ -210,20 +225,25 @@ public static partial class SchemaComparer
             {
                 bool diff = Ddl.NormalizeModule(s.Definition, o) != Ddl.NormalizeModule(t.Definition, o)
                             || s.AnsiNulls != t.AnsiNulls || s.QuotedIdentifier != t.QuotedIdentifier || s.Type != t.Type;
-                if (s.Type == "TR" && !o.IgnoreTriggerState && s.IsDisabled != t.IsDisabled) { diff = true; item.Details.Add($"Trạng thái trigger: {(s.IsDisabled ? "DISABLED" : "ENABLED")}"); }
+                if (s.Type is "TR" or "DT" && !o.IgnoreTriggerState && s.IsDisabled != t.IsDisabled) { diff = true; item.Details.Add($"Trạng thái trigger: {(s.IsDisabled ? "DISABLED" : "ENABLED")}"); }
                 if (s.AnsiNulls != t.AnsiNulls || s.QuotedIdentifier != t.QuotedIdentifier) item.Details.Add("Khác SET ANSI_NULLS / QUOTED_IDENTIFIER");
                 if (s.Type != t.Type) item.Details.Add($"Đổi loại {t.TypeDesc} → {s.TypeDesc} (DROP + CREATE)");
                 if (Ddl.NormalizeModule(s.Definition, o) != Ddl.NormalizeModule(t.Definition, o)) item.Details.Insert(0, "~ Định nghĩa (code) khác nhau");
                 if (s.IsSchemaBound != t.IsSchemaBound) item.Details.Add($"~ SCHEMABINDING: {(t.IsSchemaBound ? "có" : "không")} → {(s.IsSchemaBound ? "có" : "không")}");
-                if (Ddl.ViewIndexSig(s) != Ddl.ViewIndexSig(t))
+                if (Ddl.ViewIndexSig(s, o) != Ddl.ViewIndexSig(t, o))
                 {
                     diff = true;
-                    foreach (var ix in s.Indexes.Where(x => !t.Indexes.Any(y => y.Name.Equals(x.Name, StringComparison.OrdinalIgnoreCase) && Ddl.IndexSig(y) == Ddl.IndexSig(x)))) item.Details.Add($"+ INDEX {ix.Name} trên view");
-                    foreach (var ix in t.Indexes.Where(x => !s.Indexes.Any(y => y.Name.Equals(x.Name, StringComparison.OrdinalIgnoreCase) && Ddl.IndexSig(y) == Ddl.IndexSig(x)))) item.Details.Add($"- INDEX {ix.Name} trên view");
+                    foreach (var ix in s.Indexes.Where(x => !t.Indexes.Any(y => y.Name.Equals(x.Name, StringComparison.OrdinalIgnoreCase) && Ddl.ViewIdxSig(y, o) == Ddl.ViewIdxSig(x, o)))) item.Details.Add($"+ INDEX {ix.Name} trên view");
+                    foreach (var ix in t.Indexes.Where(x => !s.Indexes.Any(y => y.Name.Equals(x.Name, StringComparison.OrdinalIgnoreCase) && Ddl.ViewIdxSig(y, o) == Ddl.ViewIdxSig(x, o)))) item.Details.Add($"- INDEX {ix.Name} trên view");
                 }
                 item.Status = diff ? DiffStatus.Different : DiffStatus.Identical;
             }
             else item.Status = s != null ? DiffStatus.OnlyInSource : DiffStatus.OnlyInTarget;
+            if (s != null && t != null && (s.Definition == null || t.Definition == null))
+            {   // không đọc được nội dung -> không được kết luận là "giống nhau"
+                item.Status = DiffStatus.Different; item.Details.Clear();
+                item.Details.Add("? Không đọc được định nghĩa (mã hóa hoặc thiếu quyền) – không xác định được hai bên có giống nhau");
+            }
             if (s != null && s.Definition == null) item.Warnings.Add("Module ở Source bị mã hóa (WITH ENCRYPTION) – không script được.");
             res.Items.Add(item);
         }
@@ -284,6 +304,9 @@ public static partial class SchemaComparer
     static string ChkKey(CheckDef c, CompareOptions o) => c.IsSystemNamed || o.IgnoreConstraintNames ? "S:" + Ddl.CheckSig(c) : "N:" + c.Name.ToLowerInvariant();
     public static string FkKey(ForeignKeyDef f, CompareOptions o) => f.IsSystemNamed || o.IgnoreConstraintNames ? "S:" + Ddl.FkSig(f) : "N:" + f.Name.ToLowerInvariant();
 
+    static bool SameStorage(IndexDef a, IndexDef b, CompareOptions o) =>
+        a.IsDisabled == b.IsDisabled && (o.IgnoreStorage || a.IsDisabled || Ddl.StorageSig(a) == Ddl.StorageSig(b));
+
     static bool SameName(bool sysA, string a, bool sysB, string b, CompareOptions o, bool isConstraint = true) =>
         (o.IgnoreConstraintNames && isConstraint) || (sysA && sysB) || (!sysA && !sysB && string.Equals(a, b, StringComparison.OrdinalIgnoreCase));
 
@@ -305,6 +328,11 @@ public static partial class SchemaComparer
         {
             var tc = t.Col(sc.Name);
             if (tc == null) { p.Add.Add(sc); p.Details.Add($"+ Cột {Ddl.ColumnDefinition(sc, o)}"); continue; }
+            if (sc.MaskFunction != tc.MaskFunction)
+            {
+                p.Mask.Add((sc, sc.MaskFunction == null));
+                p.Details.Add($"~ Cột {Ddl.Q(sc.Name)}: MASK {tc.MaskFunction ?? "(không)"} → {sc.MaskFunction ?? "(không)"}");
+            }
             if (Sig(sc) == Sig(tc)) continue;
             p.Details.Add($"~ Cột {Ddl.Q(sc.Name)}: {Ddl.ColumnDefinition(tc, o)}  →  {Ddl.ColumnDefinition(sc, o)}");
             if (sc.IsComputed || tc.IsComputed) p.Recreate.Add((sc, tc));
@@ -320,6 +348,7 @@ public static partial class SchemaComparer
             if (t.RowCount > 0 && !tc.IsComputed) p.Warnings.Add($"DROP cột {tc.Name} sẽ mất dữ liệu cột này ({t.RowCount:N0} dòng).");
         }
 
+        PlanTemporal(p);
         if (!o.IgnoreColumnOrder && !p.Rebuild)
         {
             var expected = t.Columns.OrderBy(c => c.Ordinal).Where(c => s.Col(c.Name) != null).Select(c => c.Name.ToLowerInvariant())
@@ -348,6 +377,7 @@ public static partial class SchemaComparer
 
         if (p.Rebuild)
         {
+            if (s.IsTemporal || t.IsTemporal) p.Blocked = $"Bảng temporal cần rebuild ({p.RebuildReason}): làm tự động sẽ mất liên kết với lịch sử.";
             p.Details.Insert(0, $"⟳ Rebuild bảng ({p.RebuildReason})");
             if (t.RowCount > 0) p.Warnings.Add($"Bảng sẽ được rebuild (copy {t.RowCount:N0} dòng sang bảng mới).");
         }
@@ -375,10 +405,29 @@ public static partial class SchemaComparer
                 if (si != null) p.AddIdx.Add(si);
             }
             else if (touch) { p.DropIdx.Add(ti); p.AddIdx.Add(si); }
+            else if (!SameStorage(si, ti, o))
+            {
+                p.IdxState.Add((si, ti));
+                string St(IndexDef i) => i.IsDisabled ? "DISABLED" : $"nén {i.Compression ?? "NONE"}, fill factor {(i.FillFactor == 0 ? 100 : i.FillFactor)}";
+                p.Details.Add($"~ {IdxLabel(ti)}: {St(ti)} → {St(si)}");
+            }
         }
         foreach (var si in s.Indexes.Where(i => !IdxIgnored(i) && !tIdxKeys.Contains(IdxKey(i, o))))
         {
             p.AddIdx.Add(si); p.Details.Add($"+ {IdxLabel(si)}");
+        }
+
+        // XML index phụ thuộc clustered PK và primary XML index
+        if (p.DropIdx.Any(i => i.IsPrimaryKey || (i.IsXml && i.XmlPrimary == null)))
+            foreach (var xi in t.Indexes.Where(i => i.IsXml && !p.DropIdx.Contains(i)).ToList())
+            {
+                p.DropIdx.Add(xi); p.IdxState.RemoveAll(x => x.T == xi);
+                var keep = o.IgnoreIndexes ? xi : s.Indexes.FirstOrDefault(i => IdxKey(i, o) == IdxKey(xi, o));
+                if (keep != null && !p.AddIdx.Contains(keep) && !keep.AllColumns.Any(droppedCols.Contains)) p.AddIdx.Add(keep);
+            }
+        if (!o.IgnoreStorage && s.Compression != t.Compression && !s.Indexes.Concat(t.Indexes).Any(i => i.TypeDesc.StartsWith("CLUSTERED")))
+        {
+            p.HeapCompression = true; p.Details.Add($"~ Nén dữ liệu (heap): {t.Compression ?? "NONE"} → {s.Compression ?? "NONE"}");
         }
 
         // Check
@@ -420,6 +469,28 @@ public static partial class SchemaComparer
         return p;
     }
 
+    static void PlanTemporal(TablePlan p)
+    {
+        var s = p.S; var t = p.T;
+        if (!s.IsTemporal && !t.IsTemporal) return;
+        if (s.IsTemporal && t.IsTemporal)
+        {
+            if (!CI.Equals(s.PeriodStart, t.PeriodStart) || !CI.Equals(s.PeriodEnd, t.PeriodEnd)) { p.Blocked = "Hai bên dùng cột period khác nhau."; return; }
+            if (!CI.Equals(s.HistoryFullName, t.HistoryFullName)) { p.Blocked = $"Bảng lịch sử khác tên ({t.HistorySchema}.{t.HistoryTable} → {s.HistorySchema}.{s.HistoryTable})."; return; }
+            if (s.Retention != t.Retention) { p.Temporal = "set"; p.Details.Add($"~ Thời hạn lưu lịch sử: {t.Retention ?? "vô hạn"} → {s.Retention ?? "vô hạn"}"); }
+            return;
+        }
+        if (t.IsTemporal)
+        {
+            p.Temporal = "off"; p.Details.Add($"- SYSTEM_VERSIONING (bảng lịch sử {t.HistorySchema}.{t.HistoryTable} được giữ lại như bảng thường)");
+            return;
+        }
+        p.Details.Add($"+ SYSTEM_VERSIONING (bảng lịch sử {s.HistorySchema}.{s.HistoryTable})");
+        if (t.Col(s.PeriodStart) != null || t.Col(s.PeriodEnd) != null) { p.Blocked = $"Target đã có cột {s.PeriodStart} / {s.PeriodEnd} dạng thường: cần chuyển sang temporal thủ công."; return; }
+        p.Temporal = "on";
+        p.Add.RemoveAll(c => c.GeneratedAlways > 0);   // thêm cùng PERIOD trong một lệnh
+    }
+
     /// <summary>CHECK / computed column tham chiếu cột đổi tên chặn sp_rename -> drop trước, tạo lại sau.</summary>
     static void AttachColumnRenames(TablePlan p, List<RenameOp> cr)
     {
@@ -441,7 +512,7 @@ public static partial class SchemaComparer
     }
 
     static string IdxLabel(IndexDef i) =>
-        (i.IsPrimaryKey ? "PRIMARY KEY" : i.IsUniqueConstraint ? "UNIQUE" : (i.IsUnique ? "UNIQUE INDEX" : "INDEX")) +
+        (i.IsXml ? "XML INDEX" : i.IsPrimaryKey ? "PRIMARY KEY" : i.IsUniqueConstraint ? "UNIQUE" : (i.IsUnique ? "UNIQUE INDEX" : "INDEX")) +
         (i.IsSystemNamed ? "" : " " + i.Name) + " (" + string.Join(", ", i.KeyColumns.Select(k => k.Name)) + ")";
 
     static List<string> FkDetails(TableDef s, TableDef t, CompareOptions o)
@@ -515,6 +586,8 @@ public static partial class SchemaComparer
         var tablesCreate = items.Where(i => i.Type == "Table" && i.Status == DiffStatus.OnlyInSource).Select(i => src.Tables[Keys.Of(i.Schema, i.Name)]).ToList();
         var tablesDrop = items.Where(i => i.Type == "Table" && i.Status == DiffStatus.OnlyInTarget).Select(i => tgt.Tables[Keys.Of(i.Schema, i.Name)]).ToList();
         var tablesAlter = items.Where(i => i.Type == "Table" && i.Status == DiffStatus.Different).Select(i => r.Plans[Keys.Of(i.Schema, i.Name)]).ToList();
+        var blocked = tablesAlter.Where(p => p.Blocked != null).ToList();
+        tablesAlter.RemoveAll(p => p.Blocked != null);
 
         var dropKeys = new HashSet<string>(tablesDrop.Select(t => t.Key), CI);
         var createKeys = new HashSet<string>(tablesCreate.Select(t => t.Key), CI);
@@ -593,7 +666,7 @@ public static partial class SchemaComparer
                 bool sameCode = Ddl.NormalizeModule(sm.Definition, new CompareOptions { IgnoreWhitespace = false }) == Ddl.NormalizeModule(tm.Definition, new CompareOptions { IgnoreWhitespace = false })
                                 && sm.AnsiNulls == tm.AnsiNulls && sm.QuotedIdentifier == tm.QuotedIdentifier && sm.Type == tm.Type && sm.IsDisabled == tm.IsDisabled;
                 if (sameCode && sm.Type == "V") { viewIdxOnly.Add((sm, tm)); continue; }
-                if (sameCode && sm.Type == "TR") { modCreate.Add((sm, true)); continue; }
+                if (sameCode && sm.Type is "TR" or "DT") { modCreate.Add((sm, true)); continue; }
                 if (!parentRebuilt && sm.Type == tm.Type && Ddl.ToAlter(sm.Definition) != null) modCreate.Add((sm, true));
                 else { if (!parentRebuilt) modDrop.Add(tm); modCreate.Add((sm, false)); }
             }
@@ -676,7 +749,12 @@ public static partial class SchemaComparer
         if (tablesDrop.Count > 0)
         {
             Sec("4. DROP TABLE (chỉ có ở Target)");
-            foreach (var t in tablesDrop) L($"DROP TABLE {t.FullName};");
+            foreach (var t in tablesDrop)
+            {
+                if (t.IsTemporal) L(Ddl.VersioningOff(t));
+                L($"DROP TABLE {t.FullName};");
+                if (t.IsTemporal) L($"DROP TABLE {t.HistoryFullName};");
+            }
             Go();
         }
 
@@ -684,7 +762,8 @@ public static partial class SchemaComparer
 
         var schemaCreate = items.Where(i => i.Type == "Schema" && i.Status == DiffStatus.OnlyInSource).ToList();
         // tự thêm schema cần cho các object mới dù user không chọn
-        var neededSchemas = tablesCreate.Select(t => t.Schema).Concat(modCreate.Select(m => m.M.Schema))
+        var neededSchemas = tablesCreate.Select(t => t.Schema).Concat(modCreate.Where(m => m.M.Type != "DT").Select(m => m.M.Schema))
+            .Concat(tablesCreate.Concat(tablesAlter.Where(p => p.Temporal == "on").Select(p => p.S)).Where(t => t.IsTemporal).Select(t => t.HistorySchema))
             .Concat(seqItems.Concat(synItems).Concat(typeItems).Where(i => i.Status != DiffStatus.OnlyInTarget).Select(i => i.Schema))
             .Where(s => !tgt.Schemas.Contains(s, CI) && !CI.Equals(s, "dbo")).Distinct(CI);
         var allSchemas = schemaCreate.Select(i => i.Name).Union(neededSchemas, CI).ToList();
@@ -721,9 +800,10 @@ public static partial class SchemaComparer
             Go();
         }
 
-        if (tablesAlter.Count > 0)
+        if (tablesAlter.Count + blocked.Count > 0)
         {
             Sec("7. ALTER TABLE");
+            foreach (var p in blocked) L($"-- BỎ QUA {p.T.FullName}: {p.Blocked}");
             foreach (var p in tablesAlter) ScriptAlterTable(sb, p, o);
         }
 
@@ -783,6 +863,7 @@ public static partial class SchemaComparer
                     foreach (var x in Ddl.ViewIndexes(m)) L(x);
                     L("GO");
                 }
+                if (m.Type == "DT") L($"{(m.IsDisabled ? "DISABLE" : "ENABLE")} TRIGGER {m.FullName} ON DATABASE;\nGO");
                 if (m.Type == "TR")
                 {
                     var parent = src.Tables.TryGetValue(m.ParentKey ?? "", out var pt) ? pt.FullName : (m.ParentName == null ? null : Ddl.Q(m.ParentSchema) + "." + Ddl.Q(m.ParentName));
@@ -796,7 +877,7 @@ public static partial class SchemaComparer
             Sec("11b. INDEX TRÊN VIEW");
             foreach (var (sv, tv) in viewIdxOnly)
             {
-                bool Same(IndexDef a, IndexDef b) => a.Name.Equals(b.Name, StringComparison.OrdinalIgnoreCase) && Ddl.IndexSig(a) == Ddl.IndexSig(b);
+                bool Same(IndexDef a, IndexDef b) => a.Name.Equals(b.Name, StringComparison.OrdinalIgnoreCase) && Ddl.ViewIdxSig(a, o) == Ddl.ViewIdxSig(b, o);
                 var drop = tv.Indexes.Where(x => !sv.Indexes.Any(y => Same(x, y))).OrderBy(x => x.TypeDesc.StartsWith("CLUSTERED") ? 1 : 0).ToList();
                 // drop clustered index -> mất mọi nonclustered: tạo lại tất cả
                 var add = drop.Any(x => x.TypeDesc.StartsWith("CLUSTERED")) ? sv.Indexes : sv.Indexes.Where(x => !tv.Indexes.Any(y => Same(x, y))).ToList();
@@ -920,8 +1001,9 @@ public static partial class SchemaComparer
 
         if (p.Rebuild) { ScriptRebuild(sb, p, o); return; }
 
+        if (p.Temporal == "off") { L(Ddl.VersioningOff(t)); L($"ALTER TABLE {t.FullName} DROP PERIOD FOR SYSTEM_TIME;"); L("GO"); }
         // drop phụ thuộc
-        foreach (var i in p.DropIdx.Where(i => !i.IsPrimaryKey).Concat(p.DropIdx.Where(i => i.IsPrimaryKey))) L(Ddl.DropIndex(t, i));
+        foreach (var i in p.DropIdx.OrderBy(i => i.IsPrimaryKey ? 3 : i.IsXml && i.XmlPrimary == null ? 1 : i.IsXml ? 0 : 2)) L(Ddl.DropIndex(t, i));
         foreach (var c in p.DropChk) L(Ddl.DropConstraint(t, c.Name));
         foreach (var d in p.DropDef) L(Ddl.DropConstraint(t, d.Name));
         // drop computed trước (có thể phụ thuộc cột thường)
@@ -936,7 +1018,8 @@ public static partial class SchemaComparer
                 var def = s.DefaultFor(sc.Name)?.Definition ?? Ddl.ZeroValue(sc);
                 L($"UPDATE {t.FullName} SET {Ddl.Q(sc.Name)} = {def} WHERE {Ddl.Q(sc.Name)} IS NULL; -- chuẩn bị chuyển sang NOT NULL");
             }
-            L($"ALTER TABLE {t.FullName} ALTER COLUMN {Ddl.ColumnDefinition(sc, o, includeIdentity: false)};");
+            L($"ALTER TABLE {t.FullName} ALTER COLUMN {Ddl.ColumnDefinition(sc, o, includeIdentity: false, includeMask: false)};");
+            if (sc.MaskFunction != null && !p.Mask.Any(x => CI.Equals(x.Col.Name, sc.Name))) p.Mask.Add((sc, false));   // ALTER COLUMN có thể làm mất mask
         }
 
         foreach (var c in p.Add.Where(c => !c.IsComputed))
@@ -957,9 +1040,24 @@ public static partial class SchemaComparer
         // tách batch: CHECK/INDEX/DEFAULT tham chiếu cột vừa thêm/sửa phải compile ở batch sau
         if (p.Add.Count + p.Alter.Count + p.Recreate.Count + p.Drop.Count > 0 && p.AddDef.Count + p.AddIdx.Count + p.AddChk.Count > 0) sb.Append("GO\n");
 
+        foreach (var (mc, drop) in p.Mask)
+            L($"ALTER TABLE {t.FullName} ALTER COLUMN {Ddl.Q(mc.Name)} {(drop ? "DROP MASKED" : $"ADD MASKED WITH (FUNCTION = '{mc.MaskFunction.Replace("'", "''")}')")};");
         foreach (var d in p.AddDef) L(Ddl.AddDefault(s, d));
+        if (p.HeapCompression) L($"ALTER TABLE {t.FullName} REBUILD WITH (DATA_COMPRESSION = {s.Compression ?? "NONE"});");
+        foreach (var (si, ti) in p.IdxState) L(Ddl.AlterIndexState(t, si, ti));
         foreach (var i in Ddl.OrderIdx(p.AddIdx)) L(Ddl.CreateIndex(s, i));
         foreach (var c in p.AddChk) L(Ddl.AddCheck(s, c, o.NoCheckNewConstraints));
+        if (p.Temporal == "on")
+        {
+            var a = s.Col(s.PeriodStart); var b = s.Col(s.PeriodEnd);
+            string df(string x) => Ddl.Q($"DF_{s.Name}_{x}");
+            var max = b.Scale == 0 ? "9999-12-31 23:59:59" : "9999-12-31 23:59:59." + new string('9', b.Scale);
+            L($"ALTER TABLE {t.FullName} ADD {Ddl.ColumnDefinition(a, o)} CONSTRAINT {df(a.Name)} DEFAULT SYSUTCDATETIME(), {Ddl.ColumnDefinition(b, o)} CONSTRAINT {df(b.Name)} DEFAULT '{max}', PERIOD FOR SYSTEM_TIME ({Ddl.Q(a.Name)}, {Ddl.Q(b.Name)});");
+            foreach (var x in new[] { a, b }) if (s.DefaultFor(x.Name) == null) L(Ddl.DropConstraint(t, $"DF_{s.Name}_{x.Name}"));
+            L("GO");
+        }
+        if (p.Temporal == "on") L(Ddl.VersioningOn(s));
+        if (p.Temporal == "set") L($"ALTER TABLE {t.FullName} SET (SYSTEM_VERSIONING = ON (HISTORY_RETENTION_PERIOD = {s.Retention ?? "INFINITE"}));");
         sb.Append("GO\n");
     }
 
@@ -1017,7 +1115,7 @@ public static partial class SchemaComparer
     /// <summary>Sắp xếp module theo phụ thuộc (object được tham chiếu tạo trước).</summary>
     public static List<ModuleDef> TopoSort(List<ModuleDef> mods, List<DepRef> deps)
     {
-        int Pri(ModuleDef m) => m.Type switch { "FN" or "IF" or "TF" => 1, "V" => 2, "P" => 3, _ => 4 };
+        int Pri(ModuleDef m) => m.Type switch { "FN" or "IF" or "TF" => 1, "V" => 2, "P" => 3, "DT" => 5, _ => 4 };
         var set = mods.GroupBy(m => m.Key, CI).ToDictionary(g => g.Key, g => g.First(), CI);
         var indeg = set.Keys.ToDictionary(k => k, _ => 0, CI);
         var edges = set.Keys.ToDictionary(k => k, _ => new List<string>(), CI);
