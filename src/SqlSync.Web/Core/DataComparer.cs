@@ -18,7 +18,8 @@ public class DataCompareOptions
     public bool SyncUpdates { get; set; } = true;
     public bool SyncDeletes { get; set; } = true;
     public int BatchSize { get; set; } = 500;
-    public int SampleRows { get; set; } = 100;
+    /// <summary>Số dòng mẫu trả kèm kết quả (mặc định 0: xem dòng qua /api/data/rows).</summary>
+    public int SampleRows { get; set; }
     /// <summary>bulk (mặc định: INSERT bằng SqlBulkCopy khi đồng bộ trực tiếp) | script</summary>
     public string ApplyMode { get; set; } = "bulk";
     public int BulkBatchSize { get; set; } = 5000;
@@ -62,6 +63,7 @@ public class TableDataResult
     public bool CanSelectRows { get; set; }
     /// <summary>Dấu vân tay của toàn bộ thay đổi lúc so sánh: dùng để biết dữ liệu có đổi trước khi đồng bộ.</summary>
     [System.Text.Json.Serialization.JsonIgnore] public ulong Fingerprint { get; set; }
+    internal DiffStore Store;
     public List<string> Columns { get; set; } = new();
     public List<string> KeyColumns { get; set; } = new();
     public long SourceRows { get; set; }
@@ -77,7 +79,7 @@ public class TableDataResult
     public bool HasChanges => OnlyInSource + OnlyInTarget + Different > 0;
 }
 
-public class DataCompareResult
+public class DataCompareResult : IDisposable
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public ConnInfo Source { get; set; }
@@ -86,6 +88,8 @@ public class DataCompareResult
     public List<TableDataResult> Tables { get; set; } = new();
     internal DbModel SourceModel;
     internal DbModel TargetModel;
+    /// <summary>Xóa file tạm của các bảng.</summary>
+    public void Dispose() { lock (Tables) foreach (var t in Tables) t.Store?.Dispose(); }
 }
 
 internal interface IRowSink
@@ -232,15 +236,17 @@ public static class DataComparer
         r.RowFilter = sp.Where; r.CanSelectRows = sp.Error == null && !sp.FullRow;
         r.Warnings.AddRange(sp.Warnings);
         if (sp.Error != null) { r.Status = "NoKey"; r.Message = sp.Error; r.SourceRows = s.RowCount; r.TargetRows = t.RowCount; return r; }
-        var sink = new StatsSink(r, o.SampleRows, sp);
+        r.Store = new DiffStore();
+        var sink = new TeeSink(new List<IRowSink> { new StatsSink(r, o.SampleRows, sp), r.Store });
         try
         {
             r.HashMode = await RunAsync(src, tgt, sp, sink, ct);
+            r.Store.Complete();
             r.Status = r.HasChanges ? "Different" : "Identical";
             if (r.HashMode && !sp.FullRow) r.Warnings.Add("Thứ tự khóa giữa 2 server không khớp (collation) – đã dùng chế độ so sánh hash (tốn RAM hơn).");
         }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception ex) { r.Status = "Error"; r.Message = ex.Message; job.Log($"  Lỗi {key}: {ex.Message}"); }
+        catch (OperationCanceledException) { r.Store.Dispose(); throw; }
+        catch (Exception ex) { r.Store.Dispose(); r.Store = null; r.Status = "Error"; r.Message = ex.Message; job.Log($"  Lỗi {key}: {ex.Message}"); }
         r.Seconds = Math.Round(sw.Elapsed.TotalSeconds, 2);
         job.Log($"  {key}: S={r.SourceRows:N0} T={r.TargetRows:N0} | khác={r.Different:N0} +{r.OnlyInSource:N0} -{r.OnlyInTarget:N0} ({r.Seconds}s)");
         return r;
@@ -513,7 +519,7 @@ public static class DataComparer
                 if (before != null && before.Status is "Different" or "Identical" && before.Fingerprint != now.Fingerprint)
                 {
                     string C(TableDataResult r) => $"~{r.Different:N0} +{r.OnlyInSource:N0} -{r.OnlyInTarget:N0}";
-                    drift.Add(new { table = key, before = C(before), now = C(now) });
+                    drift.Add(new { table = key, before = C(before), now = C(now) + (C(before) == C(now) ? " (nội dung dòng đã đổi)" : "") });
                     job.Log($"  ⚠ {key}: dữ liệu đã thay đổi sau lần so sánh ({C(before)} → {C(now)})");
                 }
                 identSrc.TryGetValue(key, out var rv);
@@ -696,8 +702,17 @@ public static class DataComparer
         var src = cmp.SourceModel.Tables[table]; var tgt = cmp.TargetModel.Tables[table];
         var sp = TableSpec.Build(src, tgt, cmp.Options);
         if (sp.Error != null) throw new Exception(sp.Error);
-        var sink = new PageSink(sp, kind, q, Math.Max(0, offset), Math.Clamp(limit, 1, 1000));
-        await RunAsync(cmp.Source, cmp.Target, sp, sink, ct);
+        offset = Math.Max(0, offset); limit = Math.Clamp(limit, 1, 1000);
+        if (kind is not ("insert" or "update" or "delete")) throw new Exception("kind phải là insert, update hoặc delete");
+        var store = cmp.Tables.FirstOrDefault(t => string.Equals(t.Key, table, StringComparison.OrdinalIgnoreCase))?.Store;
+        if (store is { Overflow: false } && string.IsNullOrWhiteSpace(q))
+        {
+            var page = new PageSink(sp, kind, null, 0, limit);
+            store.Replay(kind, page, offset, limit);
+            return new { total = (long)store.Count(kind), rows = page.Rows, offset, limit };
+        }
+        var sink = new PageSink(sp, kind, q, offset, limit);
+        if (store is { Overflow: false }) store.Replay(kind, sink); else await RunAsync(cmp.Source, cmp.Target, sp, sink, ct);
         return new { total = sink.Total, rows = sink.Rows, offset, limit };
     }
 

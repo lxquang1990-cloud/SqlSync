@@ -25,6 +25,8 @@ if [ -z "$SKIP_UI" ]; then
   fresh; check "UI: chọn bảng"                 "errors: \[\]" node ui_tables.js
   fresh; check "UI: tải lại danh sách"          "bad: 0" node ui_reload.js
   fresh; python3 sync_schema.py >/dev/null
+  check "UI: giữ kết quả sau F5, cảnh báo Target đã đổi" "bad: 0" node ui_session.js
+  fresh; python3 sync_schema.py >/dev/null
   check "UI: chọn dòng"                        "errors: \[\]" node ui_rows.js
 fi
 [ $fail -eq 0 ] && echo "TẤT CẢ ĐẠT" || echo "CÓ TEST KHÔNG ĐẠT"

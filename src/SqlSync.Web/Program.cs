@@ -45,6 +45,8 @@ object FileInfoResult(string path, int previewChars = 300_000)
     return new { file = fi.Name, size = fi.Length, preview };
 }
 object ModelInfo(DbModel m) => new { kind = m.SourceKind, label = m.Label, server = m.ServerName, database = m.Database, version = m.ProductVersion, collation = m.Collation, path = m.SourcePath };
+object SchemaPayload(SchemaCompareResult r) => new { compareId = r.Id, source = ModelInfo(r.Source), target = ModelInfo(r.RealTarget ?? r.Target), items = r.Items, notices = r.Notices };
+object DataPayload(DataCompareResult r) => new { compareId = r.Id, tables = r.Tables, targetInfo = new { server = r.TargetModel.ServerName, database = r.TargetModel.Database } };
 ConnInfo LiveConn(SourceSpec s) => s?.Kind == "db" ? s.Conn : null;
 
 // ------------------------------------------------------------------ Connection
@@ -139,6 +141,10 @@ app.MapGet("/api/jobs/{id}", (string id, int? log, JobManager jm) =>
 });
 app.MapPost("/api/jobs/{id}/cancel", (string id, JobManager jm) => { jm.Get(id)?.Cts.Cancel(); return Results.Ok(); });
 
+// ------------------------------------------------------------------ Phiên so sánh còn giữ trong bộ nhớ (khôi phục sau khi F5)
+app.MapGet("/api/session/schema/{id}", (string id, SessionStore st) => st.Schema.TryGetValue(id, out var r) ? Results.Ok(SchemaPayload(r)) : Results.NotFound());
+app.MapGet("/api/session/data/{id}", (string id, SessionStore st) => st.Data.TryGetValue(id, out var r) ? Results.Ok(DataPayload(r)) : Results.NotFound());
+
 // ------------------------------------------------------------------ Snapshot / Scripts folder
 app.MapGet("/api/snapshots", () => Results.Ok(new DirectoryInfo(snapDir).GetFiles("*.snp.json").OrderByDescending(f => f.LastWriteTime)
     .Select(f => new { name = f.Name, path = f.FullName, size = f.Length, date = f.LastWriteTime })));
@@ -182,11 +188,10 @@ app.MapPost("/api/schema/compare", (SchemaCompareRequest req, JobManager jm, Ses
         var tgt = await ModelLoader.LoadAsync(req.Target, req.Source, job, ct); job.Progress = 0.8;
         job.Message = "So sánh";
         var res = SchemaComparer.Compare(src, tgt, req.Options ?? new CompareOptions());
-        st.Schema[res.Id] = res;
-        st.SchemaSpecs[res.Id] = (req.Source, req.Target);
+        st.Add(res, req.Source, req.Target);
         var stats = res.Items.GroupBy(i => i.Status).ToDictionary(g => g.Key, g => g.Count());
         job.Log($"So sánh xong: {string.Join(", ", stats.Select(kv => kv.Key + "=" + kv.Value))}");
-        return new { compareId = res.Id, source = ModelInfo(src), target = ModelInfo(tgt), items = res.Items, notices = res.Notices };
+        return SchemaPayload(res);
     });
     return Results.Ok(new { jobId = job.Id });
 });
@@ -301,8 +306,8 @@ app.MapPost("/api/data/compare", (DataCompareRequest req, JobManager jm, Session
     var job = jm.Start("data-compare", async (job, ct) =>
     {
         var res = await DataComparer.CompareAsync(req.Source.Conn, req.Target.Conn, req.Options ?? new DataCompareOptions(), job, ct);
-        st.Data[res.Id] = res;
-        return new { compareId = res.Id, tables = res.Tables, targetInfo = new { server = res.TargetModel.ServerName, database = res.TargetModel.Database } };
+        st.Add(res);
+        return DataPayload(res);
     });
     return Results.Ok(new { jobId = job.Id });
 });
@@ -323,7 +328,7 @@ app.MapPost("/api/data/recompare", (DataRecompareRequest req, JobManager jm, Ses
         lock (res.Tables)
         {
             var i = res.Tables.FindIndex(x => string.Equals(x.Key, req.Table, StringComparison.OrdinalIgnoreCase));
-            if (i >= 0) res.Tables[i] = t; else res.Tables.Add(t);
+            if (i >= 0) { res.Tables[i].Store?.Dispose(); res.Tables[i] = t; } else res.Tables.Add(t);
         }
         return t;
     });
@@ -410,6 +415,8 @@ app.MapGet("/api/files/{name}", (string name) =>
     return File.Exists(path) ? Results.File(path, "application/sql", Path.GetFileName(path)) : Results.NotFound();
 });
 
+DiffStore.Cleanup(all: false);
+app.Lifetime.ApplicationStopped.Register(() => DiffStore.Cleanup(all: true));
 app.Lifetime.ApplicationStarted.Register(() =>
 {
     var url = app.Urls.FirstOrDefault() ?? "http://localhost:5080";

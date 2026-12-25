@@ -15,12 +15,17 @@ internal sealed class RowFile : IDisposable
 
     public void Write(object[] row)
     {
-        _w.Write(row.Length);
-        foreach (var v in row) WriteVal(v);
+        WriteRow(_w, row);
         Count++;
     }
 
-    void WriteVal(object v)
+    public static void WriteRow(BinaryWriter w, object[] row)
+    {
+        w.Write(row.Length);
+        foreach (var v in row) WriteVal(w, v);
+    }
+
+    static void WriteVal(BinaryWriter _w, object v)
     {
         switch (v)
         {
@@ -52,37 +57,43 @@ internal sealed class RowFile : IDisposable
 
     public void Dispose() { _w?.Dispose(); _w = null; }
 
+    public static object[] ReadRow(BinaryReader r)
+    {
+        int n = r.ReadInt32();
+        var row = new object[n];
+        for (int i = 0; i < n; i++)
+        {
+            byte t = r.ReadByte();
+            row[i] = t switch
+            {
+                0 => null,
+                1 => r.ReadString(),
+                2 => r.ReadInt32(),
+                3 => r.ReadInt64(),
+                4 => r.ReadInt16(),
+                5 => r.ReadByte(),
+                6 => r.ReadBoolean(),
+                7 => r.ReadDecimal(),
+                8 => r.ReadDouble(),
+                9 => r.ReadSingle(),
+                10 => new DateTime(r.ReadInt64(), (DateTimeKind)r.ReadByte()),
+                11 => new DateTimeOffset(r.ReadInt64(), TimeSpan.FromMinutes(r.ReadInt16())),
+                12 => new TimeSpan(r.ReadInt64()),
+                13 => new Guid(r.ReadBytes(16)),
+                14 => r.ReadBytes(r.ReadInt32()),
+                15 => ReadBig(r),
+                _ => throw new InvalidDataException("RowFile hỏng")
+            };
+        }
+        return row;
+    }
+
     public static IEnumerable<object[]> Read(string path)
     {
         using var r = new BinaryReader(new BufferedStream(File.OpenRead(path), 1 << 16), Encoding.UTF8);
         while (r.BaseStream.Position < r.BaseStream.Length)
         {
-            int n = r.ReadInt32();
-            var row = new object[n];
-            for (int i = 0; i < n; i++)
-            {
-                byte t = r.ReadByte();
-                row[i] = t switch
-                {
-                    0 => null,
-                    1 => r.ReadString(),
-                    2 => r.ReadInt32(),
-                    3 => r.ReadInt64(),
-                    4 => r.ReadInt16(),
-                    5 => r.ReadByte(),
-                    6 => r.ReadBoolean(),
-                    7 => r.ReadDecimal(),
-                    8 => r.ReadDouble(),
-                    9 => r.ReadSingle(),
-                    10 => new DateTime(r.ReadInt64(), (DateTimeKind)r.ReadByte()),
-                    11 => new DateTimeOffset(r.ReadInt64(), TimeSpan.FromMinutes(r.ReadInt16())),
-                    12 => new TimeSpan(r.ReadInt64()),
-                    13 => new Guid(r.ReadBytes(16)),
-                    14 => r.ReadBytes(r.ReadInt32()),
-                    15 => ReadBig(r),
-                    _ => throw new InvalidDataException("RowFile hỏng")
-                };
-            }
+            var row = ReadRow(r);
             yield return row;
         }
     }

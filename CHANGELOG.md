@@ -2,6 +2,16 @@
 
 Dự án dùng [Semantic Versioning](https://semver.org/lang/vi/).
 
+## 4.3.0
+
+### Thêm mới
+- Lật trang và tìm kiếm trong danh sách dòng gần như tức thì, kể cả bảng hàng triệu dòng. Kết quả so sánh được lưu ở file tạm và tự xóa.
+- Giữ kết quả, lựa chọn và tab đang mở sau khi F5.
+
+### Thay đổi
+- **Encrypt** bật mặc định cho kết nối mới. Project và kết nối đã lưu giữ nguyên thiết lập cũ.
+- Chỉ giữ 8 phiên so sánh gần nhất trong bộ nhớ.
+
 ## 4.2.2
 
 Bản sửa độ tin cậy. Nên nâng cấp nếu đang dùng 4.2.1 trở về trước.

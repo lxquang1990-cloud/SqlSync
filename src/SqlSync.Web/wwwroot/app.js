@@ -516,23 +516,25 @@ $('#pnlFilter').addEventListener('input', updateBadges);
 $('#pnlFilter').addEventListener('change', updateBadges);
 
 $('#btnSchemaCompare').addEventListener('click', compareSchema);
+function setSchemaResult(r) {
+  S.res = r; S.active = null;
+  S.sel = new Set(r.items.filter(i => i.status !== 'Identical').map(i => i.id));
+  const types = [...new Set(r.items.map(i => i.type))].sort();
+  $('#schemaTypeFilter').innerHTML = '<option value="">Tất cả loại</option>' + types.map(t => `<option>${t}</option>`).join('');
+  S.type = '';
+  $('#schemaDetail').classList.add('hidden');
+  $('#repHtml').href = `/api/schema/report/${r.compareId}?format=html`;
+  $('#repXlsx').href = `/api/schema/report/${r.compareId}?format=xlsx`;
+  $('#schemaReports').classList.remove('hidden');
+  renderSchema();
+}
 async function compareSchema() {
   const source = validSpec('source'), target = validSpec('target');
   if (!source || !target) return;
   try {
     TS.listFor = null;   // cấu trúc / số dòng có thể đã đổi: lần mở sau tải lại danh sách bảng
     const r = await runJob('So sánh cấu trúc', api('/api/schema/compare', { source, target, options: schemaOptions() }));
-    const keep = S.res && S.res.compareId ? new Set(S.sel) : null;
-    S.res = r; S.active = null;
-    S.sel = new Set(r.items.filter(i => i.status !== 'Identical').map(i => i.id));
-    const types = [...new Set(r.items.map(i => i.type))].sort();
-    $('#schemaTypeFilter').innerHTML = '<option value="">Tất cả loại</option>' + types.map(t => `<option>${t}</option>`).join('');
-    S.type = '';
-    $('#schemaDetail').classList.add('hidden');
-    $('#repHtml').href = `/api/schema/report/${r.compareId}?format=html`;
-    $('#repXlsx').href = `/api/schema/report/${r.compareId}?format=xlsx`;
-    $('#schemaReports').classList.remove('hidden');
-    renderSchema();
+    setSchemaResult(r);
   } catch (e) { toast('So sánh lỗi: ' + e.message, true); }
 }
 
@@ -730,13 +732,16 @@ async function compareData() {
   try {
     TS.listFor = null;
     const r = await runJob('So sánh dữ liệu', api('/api/data/compare', { source, target, options: dataOptions() }));
-    D.res = r; D.active = null; D.rowSel = {};
-    D.sel = new Set(r.tables.filter(t => t.status === 'Different').map(t => t.key));
-    $('#drepHtml').href = `/api/data/report/${r.compareId}?format=html`; $('#drepXlsx').href = `/api/data/report/${r.compareId}?format=xlsx`;
-    $('#dataReports').classList.remove('hidden');
-    $('#dataDetail').classList.add('hidden');
-    renderData();
+    setDataResult(r);
   } catch (e) { toast('So sánh lỗi: ' + e.message, true); }
+}
+function setDataResult(r) {
+  D.res = r; D.active = null; D.rowSel = {};
+  D.sel = new Set(r.tables.filter(t => t.status === 'Different').map(t => t.key));
+  $('#drepHtml').href = `/api/data/report/${r.compareId}?format=html`; $('#drepXlsx').href = `/api/data/report/${r.compareId}?format=xlsx`;
+  $('#dataReports').classList.remove('hidden');
+  $('#dataDetail').classList.add('hidden');
+  renderData();
 }
 function renderData() {
   const r = D.res;
@@ -927,6 +932,31 @@ $('#btnDataSync').addEventListener('click', async () => {
   } catch (e) { toast('Đồng bộ lỗi: ' + e.message, true); }
 });
 
+/* ===================================================== GIỮ KẾT QUẢ SAU KHI F5 */
+// Kết quả nằm ở server; tab trình duyệt chỉ nhớ mã phiên và lựa chọn (sessionStorage: riêng từng tab, mất khi đóng tab)
+const SS = 'sqlsync.session';
+window.addEventListener('pagehide', () => {
+  const o = { tab: $('.tab.active')?.dataset.tab };
+  if (S.res) o.schema = { id: S.res.compareId, sel: [...S.sel], active: S.active };
+  if (D.res) o.data = { id: D.res.compareId, sel: [...D.sel], active: D.active, rows: rowSelectionsPayload() };
+  try { sessionStorage.setItem(SS, JSON.stringify(o)); } catch { }
+});
+async function restoreSession() {
+  let o; try { o = JSON.parse(sessionStorage.getItem(SS)); } catch { }
+  if (!o) return;
+  const load = async (kind, id) => { try { return await api(`/api/session/${kind}/${id}`); } catch { return null; } };   // app đã khởi động lại hoặc phiên quá cũ
+  if (o.tab) $(`.tab[data-tab="${o.tab}"]`)?.click();
+  if (o.schema) { const r = await load('schema', o.schema.id); if (r) { setSchemaResult(r); S.sel = new Set(o.schema.sel); renderSchema(); if (o.schema.active) { S.active = o.schema.active; renderSchema(); showSchemaDetail(S.active); } } }
+  if (o.data) {
+    const r = await load('data', o.data.id);
+    if (r) {
+      setDataResult(r); D.sel = new Set(o.data.sel);
+      for (const [k, kinds] of Object.entries(o.data.rows || {})) for (const [kind, s] of Object.entries(kinds)) Object.assign(rs(k, kind), { base: s.base, except: new Set(s.except) });
+      D.active = o.data.active; renderData(); if (D.active) showDataDetail(D.active);
+    }
+  }
+}
+
 /* ===================================================== PROJECT */
 async function loadProjects(selectName) {
   try {
@@ -990,4 +1020,5 @@ function resetResults() {
   for (const side of ['source', 'target']) { const s = store.get('side.' + side); if (s) setSpec(side, s); }
   await loadProjects();
   updateDirLabel();
+  await restoreSession();
 })();

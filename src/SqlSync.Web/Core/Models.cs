@@ -12,7 +12,7 @@ public class ConnInfo
     public string Auth { get; set; } = "sql";      // sql | windows | entra
     public string User { get; set; }
     public string Password { get; set; }
-    public bool Encrypt { get; set; }
+    public bool Encrypt { get; set; } = true;
     public bool TrustServerCertificate { get; set; } = true;
     public int Timeout { get; set; } = 30;
     /// <summary>Ghi nhớ mật khẩu khi lưu project (mã hóa).</summary>
