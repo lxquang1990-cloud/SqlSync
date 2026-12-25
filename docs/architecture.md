@@ -34,6 +34,12 @@ flowchart LR
 | `Core/Ddl.cs` | Sinh DDL T-SQL |
 | `Core/Review.cs` | Đối tượng phụ thuộc và cảnh báo mất dữ liệu |
 | `Core/DeploySafety.cs` | Backup và script rollback cấu trúc |
+| `Core/Drift.cs` | Kiểm tra Target có thay đổi sau lần so sánh |
+| `Core/Operations.cs` | Mọi thao tác ghi: dùng chung cho giao diện, API, dòng lệnh |
+| `Core/Guard.cs`, `Core/History.cs` | Môi trường được bảo vệ, lịch sử |
+| `Core/ColumnRules.cs` | Quy tắc cột, che dữ liệu |
+| `Core/DiffStore.cs` | Lưu dòng khác biệt ra file tạm để lật trang nhanh |
+| `Core/Cli.cs`, `Core/Tr.cs` | Dòng lệnh, dịch sang tiếng Anh (`wwwroot/en.json`) |
 | `Core/ScriptExecutor.cs` | Chạy script theo batch `GO`, trong transaction |
 | `Core/DataComparer.cs` | So sánh và đồng bộ dữ liệu |
 | `Core/SqlValue.cs`, `Core/RowFile.cs` | So sánh giá trị, literal T-SQL, file tạm dạng binary |
@@ -54,6 +60,8 @@ Script được sắp theo thứ tự an toàn:
 7. Tạo hoặc `ALTER` module theo thứ tự phụ thuộc, kèm index của indexed view.
 8. `sp_refreshview` cho view bị ảnh hưởng.
 
+`sp_rename` và `ALTER SCHEMA` không cập nhật định nghĩa lưu trong `sys.sql_modules`. SqlSync sửa tên trong câu `CREATE` theo tên thật trước khi so sánh và sinh script.
+
 Một số thay đổi `ALTER COLUMN` không làm được, ví dụ thêm hoặc bỏ `IDENTITY`. Khi đó bảng được **rebuild**: tạo bảng mới, copy dữ liệu, rồi đổi tên.
 
 Module dùng `ALTER` thay vì `CREATE OR ALTER`, để định nghĩa SQL Server lưu lại trùng từng byte với Source.
@@ -66,7 +74,7 @@ Hai bên được đọc song song theo thứ tự khóa rồi **merge-join dạ
 
 Việc ghi được chia làm hai pha:
 
-1. **Chỉ đọc.** Ghi thay đổi ra file tạm và sinh script rollback.
-2. **Ghi trong một transaction.** Tạm tắt FK và trigger. INSERT dùng `SqlBulkCopy`. UPDATE và DELETE được bulk vào bảng tạm rồi chạy một lệnh JOIN. Cuối cùng bật lại FK `WITH CHECK`, để constraint vẫn ở trạng thái *trusted*.
+1. **Chỉ đọc.** Ghi thay đổi ra file tạm và sinh script rollback. Dấu vân tay của thay đổi được đối chiếu với lần so sánh; khác nhau thì dừng.
+2. **Ghi trong một transaction.** Khóa các bảng sắp ghi, tạm tắt FK và trigger. INSERT dùng `SqlBulkCopy`. UPDATE và DELETE được bulk vào bảng tạm rồi chạy một lệnh JOIN. Cuối cùng bật lại FK `WITH CHECK`, để constraint vẫn ở trạng thái *trusted*. FK vốn đã untrusted thì được bật lại `WITH NOCHECK`.
 
 Chế độ **script** tham số hóa từng câu lệnh qua `sp_executesql` để SQL Server tái sử dụng execution plan. Trên bộ test ERP, cách này giảm thời gian từ khoảng 214 giây xuống khoảng 14 giây.

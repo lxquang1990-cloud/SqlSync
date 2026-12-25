@@ -12,7 +12,7 @@ public class ConnInfo
     public string Auth { get; set; } = "sql";      // sql | windows | entra
     public string User { get; set; }
     public string Password { get; set; }
-    public bool Encrypt { get; set; }
+    public bool Encrypt { get; set; } = true;
     public bool TrustServerCertificate { get; set; } = true;
     public int Timeout { get; set; } = 30;
     /// <summary>Ghi nhớ mật khẩu khi lưu project (mã hóa).</summary>
@@ -94,6 +94,8 @@ public class DbModel
     public List<ExtProp> ExtProps { get; set; } = new();
     public List<PermDef> Permissions { get; set; } = new();
     public Dictionary<string, PrincipalDef> Principals { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Những thứ SqlSync thấy nhưng không so sánh / không sinh script được – phải báo cho người dùng.</summary>
+    public List<Notice> Notices { get; set; } = new();
 
     [JsonIgnore] public Version ParsedVersion => Version.TryParse(ProductVersion, out var v) ? v : new Version(10, 0);
     [JsonIgnore] public bool SupportsCreateOrAlter => ParsedVersion >= new Version(13, 0, 4001);
@@ -115,10 +117,18 @@ public class DbModel
         ObjectFiles = new(ObjectFiles ?? new(), StringComparer.OrdinalIgnoreCase);
         UserTypes = new(UserTypes ?? new(), StringComparer.OrdinalIgnoreCase);
         Principals = new(Principals ?? new(), StringComparer.OrdinalIgnoreCase);
-        ExtProps ??= new(); Permissions ??= new();
+        ExtProps ??= new(); Permissions ??= new(); Notices ??= new();
         Schemas ??= new(); Dependencies ??= new();
         return this;
     }
+}
+
+public class Notice
+{
+    public string Object { get; set; }
+    public string Message { get; set; }
+    /// <summary>Source | Target | Both (điền khi so sánh).</summary>
+    public string Side { get; set; }
 }
 
 public static class Keys
@@ -139,6 +149,19 @@ public class TableDef
     public List<CheckDef> Checks { get; set; } = new();
     public List<DefaultDef> Defaults { get; set; } = new();
     public List<ForeignKeyDef> ForeignKeys { get; set; } = new();
+    /// <summary>Nén dữ liệu của heap (bảng có clustered index: xem IndexDef.Compression). null = NONE.</summary>
+    public string Compression { get; set; }
+    // --- temporal (system-versioned)
+    public bool IsTemporal { get; set; }
+    public string HistorySchema { get; set; }
+    public string HistoryTable { get; set; }
+    public string PeriodStart { get; set; }
+    public string PeriodEnd { get; set; }
+    /// <summary>vd "6 MONTHS"; null = vô hạn.</summary>
+    public string Retention { get; set; }
+    [JsonIgnore] public string HistoryFullName => HistoryTable == null ? null : Ddl.Q(HistorySchema) + "." + Ddl.Q(HistoryTable);
+    /// <summary>Có security policy (row-level security) lọc dòng khi đọc.</summary>
+    [JsonIgnore] public bool HasRowSecurity { get; set; }
 
     [JsonIgnore] public IndexDef PrimaryKey => Indexes.FirstOrDefault(i => i.IsPrimaryKey);
     public ColumnDef Col(string name) => Columns.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
@@ -165,6 +188,13 @@ public class ColumnDef
     public bool IsSparse { get; set; }
     /// <summary>Alias type do người dùng định nghĩa ("schema.name"), null nếu kiểu hệ thống.</summary>
     public string UserType { get; set; }
+    /// <summary>1 = ROW START, 2 = ROW END của temporal table (SQL Server tự sinh).</summary>
+    public int GeneratedAlways { get; set; }
+    public bool IsHidden { get; set; }
+    public string MaskFunction { get; set; }
+    public bool IsEncrypted { get; set; }
+    /// <summary>Cột bị mask và tài khoản đang dùng không có quyền UNMASK -> giá trị đọc được là giá trị giả.</summary>
+    [JsonIgnore] public bool MaskBlocked { get; set; }
 
     [JsonIgnore] public bool IsRowVersion => TypeName is "timestamp" or "rowversion";
     [JsonIgnore] public bool IsString => TypeName is "char" or "varchar" or "nchar" or "nvarchar" or "text" or "ntext";
@@ -184,6 +214,14 @@ public class IndexDef
     public bool IgnoreDupKey { get; set; }
     public List<IndexCol> KeyColumns { get; set; } = new();
     public List<string> Included { get; set; } = new();
+    public bool IsDisabled { get; set; }
+    public int FillFactor { get; set; }
+    /// <summary>null = NONE (hoặc COLUMNSTORE với columnstore).</summary>
+    public string Compression { get; set; }
+    /// <summary>XML index phụ: tên primary XML index và loại PATH | VALUE | PROPERTY.</summary>
+    public string XmlPrimary { get; set; }
+    public string XmlKind { get; set; }
+    [JsonIgnore] public bool IsXml => TypeDesc == "XML";
     [JsonIgnore] public bool IsConstraint => IsPrimaryKey || IsUniqueConstraint;
     [JsonIgnore] public bool IsColumnstore => TypeDesc?.Contains("COLUMNSTORE") == true;
 
@@ -202,6 +240,7 @@ public class CheckDef
     public bool IsSystemNamed { get; set; }
     public string Definition { get; set; }
     public bool IsDisabled { get; set; }
+    public bool IsNotTrusted { get; set; }
 }
 
 public class DefaultDef
@@ -226,6 +265,8 @@ public class ForeignKeyDef
     public string OnUpdate { get; set; }
     public bool IsDisabled { get; set; }
     public bool NotForReplication { get; set; }
+    /// <summary>Đang bật nhưng chưa được kiểm tra (WITH NOCHECK): có thể có dòng mồ côi.</summary>
+    public bool IsNotTrusted { get; set; }
     [JsonIgnore] public string TableKey => Keys.Of(Schema, Table);
     [JsonIgnore] public string RefKey => Keys.Of(RefSchema, RefTable);
 }
@@ -234,7 +275,7 @@ public class ModuleDef
 {
     public string Schema { get; set; }
     public string Name { get; set; }
-    public string Type { get; set; }      // V, P, FN, IF, TF, TR
+    public string Type { get; set; }      // V, P, FN, IF, TF, TR, DT (DDL trigger, schema = DATABASE)
     public string TypeDesc { get; set; }
     public string Definition { get; set; }
     public bool AnsiNulls { get; set; }
@@ -247,9 +288,12 @@ public class ModuleDef
     public List<IndexDef> Indexes { get; set; } = new();
     [JsonIgnore] public string Key => Keys.Of(Schema, Name);
     [JsonIgnore] public string ParentKey => ParentName == null ? null : Keys.Of(ParentSchema, ParentName);
-    [JsonIgnore] public string FullName => Ddl.Q(Schema) + "." + Ddl.Q(Name);
+    [JsonIgnore] public string FullName => Type == "DT" ? Ddl.Q(Name) : Ddl.Q(Schema) + "." + Ddl.Q(Name);
+    /// <summary>Tên cũ còn nằm trong định nghĩa vì object từng được sp_rename / ALTER SCHEMA (đã sửa trong Definition).</summary>
+    public string DefinitionName { get; set; }
     [JsonIgnore] public string Kind => Type switch
     {
+        "DT" => "DdlTrigger",
         "V" => "View",
         "P" => "Procedure",
         "FN" or "IF" or "TF" => "Function",

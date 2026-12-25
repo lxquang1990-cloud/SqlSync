@@ -27,6 +27,7 @@ Giá trị mặc định là cấu hình khuyến nghị: an toàn và giữ d�
 | IDENTITY seed | **Bỏ qua** |
 | Comment trong code, hoa/thường trong code | So sánh |
 | Collation | So sánh |
+| Nén dữ liệu, fill factor | So sánh |
 | Tên constraint, trạng thái trigger | So sánh |
 | Index (trừ PK/Unique), foreign key, check constraint | So sánh |
 

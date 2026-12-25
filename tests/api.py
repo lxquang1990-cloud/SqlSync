@@ -25,3 +25,20 @@ def quiet(jid):
             if j["status"]!="done": raise Exception("JOB "+j["status"]+": "+str(j["error"]))
             return j["result"]
         time.sleep(0.3)
+
+# COLLECT=<file>: ghi lại mọi thông điệp server trả về (dùng để kiểm tra bản dịch, xem i18n_check.js)
+import os
+if os.environ.get("COLLECT"):
+    _load = json.load
+    def _walk(o, k=""):
+        if isinstance(o, dict):
+            for a, b in o.items(): yield from _walk(b, a)
+        elif isinstance(o, list):
+            for x in o: yield from _walk(x, k)
+        elif isinstance(o, str) and k in ("message", "error", "details", "warnings", "log", "reason", "before", "now"): yield o
+    def _spy(f, *a, **kw):
+        r = _load(f, *a, **kw)
+        with open(os.environ["COLLECT"], "a") as w:
+            for x in _walk(r): w.write(json.dumps(x, ensure_ascii=False) + "\n")
+        return r
+    json.load = _spy

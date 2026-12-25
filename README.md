@@ -60,18 +60,45 @@ Xem giá trị cũ và mới của từng ô, lọc bằng điều kiện WHERE,
   <img src="docs/images/rows-light.png" alt="Chọn từng dòng dữ liệu để đồng bộ">
 </picture>
 
+### Che dữ liệu nhạy cảm, bảo vệ production
+
+Chép dữ liệu production về test mà không mang theo email hay số điện thoại thật. Đánh dấu server chỉ xem, hoặc phải gõ tên trước khi ghi.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/rules-dark.png">
+  <img src="docs/images/rules-light.png" alt="Quy tắc cột: che email và số điện thoại">
+</picture>
+
+### Lịch sử và hoàn tác
+
+Mọi lần ghi vào Target đều được lưu lại, kèm nút hoàn tác.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/history-dark.png">
+  <img src="docs/images/history-light.png" alt="Lịch sử đồng bộ với nút hoàn tác">
+</picture>
+
+### Chạy bằng dòng lệnh
+
+```bash
+SqlSync sync --source env:PROD_DB --target env:TEST_DB --yes --rule "*.Email = email"
+```
+
+Có mã thoát rõ ràng cho lịch chạy và CI. Xem [hướng dẫn dòng lệnh](docs/cli.md).
+
 ### Và còn nữa
 
 | | |
 |---|---|
 | **Nguồn so sánh** | Database, snapshot, hoặc thư mục script `.sql` trong Git, kết hợp tùy ý |
-| **An toàn** | Chạy trong transaction, snapshot hoặc `BACKUP DATABASE` trước khi triển khai, sinh script rollback, gõ tên Target để xác nhận |
+| **An toàn** | Dừng lại nếu Target đã thay đổi sau lần so sánh, chạy trong transaction, snapshot hoặc `BACKUP DATABASE` trước khi triển khai, sinh script rollback, gõ tên Target để xác nhận |
 | **Phụ thuộc** | Tự thêm đối tượng liên quan và sắp đúng thứ tự, kể cả FK vòng và view `SCHEMABINDING` |
-| **Hiệu năng** | So sánh dạng streaming, ghi bằng `SqlBulkCopy`: khoảng 61.000 thay đổi trong khoảng 12 giây trên bộ test ERP |
+| **Hiệu năng** | So sánh dạng streaming, ghi bằng `SqlBulkCopy`: khoảng 61.000 thay đổi trong khoảng 12 giây trên bộ test ERP; lật trang tức thì trên bảng hàng triệu dòng |
 | **Bộ lọc** | Theo bảng, loại đối tượng, schema, wildcard |
 | **Báo cáo** | HTML và Excel |
 | **Project** | Lưu kết nối, tùy chọn, bộ lọc; mật khẩu được mã hóa |
-| **Tự động hóa** | [HTTP API](docs/api.md) để dùng trong script hoặc CI |
+| **Tự động hóa** | [Dòng lệnh](docs/cli.md) và [HTTP API](docs/api.md) |
+| **Ngôn ngữ** | Tiếng Việt và tiếng Anh |
 
 ## Cách hoạt động
 
@@ -93,11 +120,11 @@ Chi tiết về thuật toán và thứ tự script nằm trong [Kiến trúc](d
 
 | Đối tượng | Hỗ trợ |
 |---|---|
-| Bảng | Cột, IDENTITY, computed, DEFAULT, PK, UNIQUE, FK, CHECK, index (kể cả filtered, INCLUDE, columnstore) |
-| Code | View (kể cả indexed view), stored procedure, function, trigger |
+| Bảng | Cột, IDENTITY, computed, DEFAULT, PK, UNIQUE, FK, CHECK, index (kể cả filtered, INCLUDE, columnstore, XML), nén dữ liệu, data masking, temporal table |
+| Code | View (kể cả indexed view), stored procedure, function, trigger, DDL trigger |
 | Khác | Schema, sequence, synonym, user-defined type, table type, extended property |
 | Tùy chọn, mặc định tắt | Quyền GRANT/DENY, user, role |
-| **Chưa hỗ trợ** | Partition, full-text, temporal table, memory-optimized table, CLR, DDL trigger, module `WITH ENCRYPTION` |
+| **Chưa hỗ trợ** | Partition, full-text, memory-optimized table, CLR, module `WITH ENCRYPTION`. SqlSync liệt kê rõ khi gặp những thứ này |
 
 Bộ test chạy trên SQL Server 2022. Các phiên bản khác chưa được kiểm thử.
 
@@ -108,6 +135,7 @@ Alias type đang được dùng làm kiểu cột sẽ không tự đổi. SqlSy
 - [Hướng dẫn sử dụng](docs/user-guide.md)
 - [Tùy chọn và giá trị mặc định](docs/options.md)
 - [Kiến trúc](docs/architecture.md)
+- [Dòng lệnh](docs/cli.md)
 - [API](docs/api.md)
 - [Báo cáo test](docs/testing-report.md)
 - [Lịch sử thay đổi](CHANGELOG.md)

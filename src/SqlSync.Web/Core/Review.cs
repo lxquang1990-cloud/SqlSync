@@ -76,10 +76,14 @@ public static class SchemaReview
             if (i.Type == "Table" && i.Status == DiffStatus.OnlyInTarget && i.TargetRows > 0)
                 W("high", obj, $"DROP bảng đang có {i.TargetRows:N0} dòng – dữ liệu sẽ mất.");
 
+            if (i.Type == "Table" && i.Status == DiffStatus.OnlyInTarget && r.Target.Tables.TryGetValue(key, out var tmpT) && tmpT.IsTemporal)
+                W("high", obj, $"Bảng temporal: bảng lịch sử {tmpT.HistorySchema}.{tmpT.HistoryTable} cũng bị DROP.");
             if (i.Type == "Table" && i.Status == DiffStatus.Different && r.Plans.TryGetValue(key, out var p))
             {
                 bool renamed = renamedTables.Contains(key);
                 var t = p.T; var tn = t.FullName;
+                if (p.Blocked != null) { W("high", obj, $"Bảng này KHÔNG được triển khai: {p.Blocked}"); continue; }
+                if (p.Temporal == "off") W("medium", obj, $"Tắt SYSTEM_VERSIONING: từ nay không ghi lịch sử nữa; bảng {t.HistorySchema}.{t.HistoryTable} được giữ lại như bảng thường.");
                 foreach (var c in p.Drop.Where(c => c.IsComputed))
                     W("info", obj, $"DROP cột tính toán {c.Name} (không mất dữ liệu gốc).");
                 foreach (var c in p.Drop.Where(c => !c.IsComputed))
@@ -166,6 +170,9 @@ public static class SchemaReview
             foreach (var w in i.Warnings.Where(w => !w.StartsWith("DROP cột") && !w.StartsWith("Bảng ở Target") && !w.StartsWith("Bảng sẽ được rebuild")))
                 W("medium", obj, w);
         }
+
+        foreach (var n in r.Notices.Where(n => n.Side != "Target" && items.Any(i => i.Type != "Schema" && (CI.Equals(Keys.Of(i.Schema, i.Name), n.Object) || n.Object.StartsWith(Keys.Of(i.Schema, i.Name) + ".", StringComparison.OrdinalIgnoreCase)))))
+            W("medium", n.Object, n.Message);
 
         int skippedRenamed = checks.RemoveAll(c => renamedTables.Contains(c.Obj));
         if (skippedRenamed > 0) W("info", "", $"Bỏ qua {skippedRenamed} kiểm tra dữ liệu trên bảng/cột được đổi tên (tên mới chưa tồn tại ở Target).");

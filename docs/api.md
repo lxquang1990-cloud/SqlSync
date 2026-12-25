@@ -7,6 +7,14 @@ Tác vụ dài trả về `{ "jobId": "…" }`. Gọi `GET /api/jobs/{id}` cho �
 > [!IMPORTANT]
 > API không có xác thực và chỉ dành cho máy local. Xem [SECURITY.md](../SECURITY.md).
 
+Khi `status` là `error`, `errorCode` cho biết thao tác ghi bị dừng vì lý do an toàn. Chưa có gì được ghi vào Target.
+
+| `errorCode` | Nguyên nhân | Chạy tiếp |
+|---|---|---|
+| `drift` | Target hoặc dữ liệu đã thay đổi sau lần so sánh; `errorData` liệt kê chi tiết | So sánh lại, hoặc gửi `"force": true` |
+| `confirm` | Môi trường được bảo vệ | Gửi `"ack": "<tên môi trường>"` |
+| `readonly` | Môi trường chỉ xem | Không thể |
+
 ## Endpoint
 
 | Method | Endpoint | Mô tả |
@@ -34,8 +42,16 @@ Tác vụ dài trả về `{ "jobId": "…" }`. Gọi `GET /api/jobs/{id}` cho �
 | GET, POST | `/api/projects` | Liệt kê, lưu project |
 | GET, DELETE | `/api/projects/{name}` | Mở, xóa project |
 | GET | `/api/files/{name}` | Tải script đã sinh |
+| GET | `/api/history` | Các lần đã ghi vào Target |
+| POST | `/api/history/{id}/rollback` | Hoàn tác một lần đồng bộ (job) |
+| GET, PUT | `/api/environments` | Đọc, lưu môi trường được bảo vệ |
+| GET | `/api/session/schema/{compareId}`, `/api/session/data/{compareId}` | Lấy lại kết quả so sánh còn trong bộ nhớ |
 
-## Ví dụ: kiểm tra lệch cấu trúc trong CI
+Thêm `&lang=en` vào URL báo cáo để có bản tiếng Anh.
+
+## Ví dụ: kiểm tra lệch cấu trúc
+
+Trong CI, dùng [dòng lệnh](cli.md) sẽ gọn hơn. Gọi API phù hợp khi bạn cần xử lý kết quả chi tiết.
 
 Script dưới đây trả exit code 1 nếu hai database khác nhau. Nó chỉ đọc, không ghi gì vào Target.
 
