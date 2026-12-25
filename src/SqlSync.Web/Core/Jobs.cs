@@ -30,8 +30,12 @@ public class Job
     readonly List<string> _log = new();
     int _dropped;
 
+    /// <summary>Nhận từng dòng log (dòng lệnh in ra màn hình).</summary>
+    [JsonIgnore] public Action<string> OnLog { get; init; }
+
     public void Log(string line)
     {
+        OnLog?.Invoke(line);
         lock (_log) { _log.Add($"[{DateTime.Now:HH:mm:ss}] {line}"); if (_log.Count > 5000) { _log.RemoveRange(0, 1000); _dropped += 1000; } }
     }
     public List<string> LogSince(int from)

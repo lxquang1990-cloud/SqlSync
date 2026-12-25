@@ -185,7 +185,7 @@ def notices():
           "CREATE TABLE z(Id int CONSTRAINT zz PRIMARY KEY);EXEC('CREATE PROC e WITH ENCRYPTION AS SELECT 2')")
     r = schema(); m = ' '.join(n['message'] for n in r['notices']); ok('partition', 'Partition' in m, m); ok('module mã hóa không bị coi là giống nhau', any(x[1] == 'e' for x in diffs(r)) and 'ENCRYPTION' in m, diffs(r))
 
-if __name__ == '__main__':
+def main():
     pat = sys.argv[1] if len(sys.argv) > 1 else ''
     for f in tests:
         if pat not in f.__name__: continue
@@ -194,3 +194,5 @@ if __name__ == '__main__':
         except Exception as e: ok(f.__name__ + ' chạy hết', False, repr(e)[:600])
     print(f"RELIABILITY: {ran - len(bad)} / {ran} đạt")
     sys.exit(1 if bad else 0)
+
+if __name__ == '__main__': main()

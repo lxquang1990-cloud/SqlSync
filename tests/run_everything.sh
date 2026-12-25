@@ -19,6 +19,7 @@ fresh; check "Snapshot, script folder, review, project, filter" "after folder de
 fresh; check "Lọc WHERE và chọn từng dòng (API)" "Customers after: ~ 2 \+ 1 - 1" python3 rows_api.py
 check "ERP: FK vòng, index, stored procedure (A/B/C)" "Kịch bản C" bash erp/run_all.sh
 check "Độ tin cậy: IDENTITY, drift, temporal, masking, sp_rename…" "RELIABILITY: ([0-9]+) / \1 đạt" python3 reliability.py
+check "5.0: quy tắc cột, môi trường, lịch sử, dòng lệnh" "RELIABILITY: ([0-9]+) / \1 đạt" python3 v5_test.py
 v4/reset_v4.sh >/dev/null; check "Rename, UDT, quyền, backup, rollback" "24 / 24" python3 v4/v4_test.py
 if [ -z "$SKIP_UI" ]; then
   fresh; check "UI: so sánh, wizard, project"  "errors: \[\]" node ui_compare.js
@@ -26,6 +27,7 @@ if [ -z "$SKIP_UI" ]; then
   fresh; check "UI: tải lại danh sách"          "bad: 0" node ui_reload.js
   fresh; python3 sync_schema.py >/dev/null
   check "UI: giữ kết quả sau F5, cảnh báo Target đã đổi" "bad: 0" node ui_session.js
+  fresh; check "UI: môi trường, lịch sử, tiếng Anh" "bad: 0" node ui_v5.js
   fresh; python3 sync_schema.py >/dev/null
   check "UI: chọn dòng"                        "errors: \[\]" node ui_rows.js
 fi

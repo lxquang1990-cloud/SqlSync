@@ -2,6 +2,18 @@
 
 Dự án dùng [Semantic Versioning](https://semver.org/lang/vi/).
 
+## 5.0.0
+
+### Thêm mới
+- **Dòng lệnh**: `compare`, `sync`, `snapshot`, `export`, `history`, `rollback`, có mã thoát cho lịch chạy và CI. Xem [docs/cli.md](docs/cli.md).
+- **Lịch sử**: mọi lần ghi vào Target được lưu lại, hoàn tác bằng một nút.
+- **Môi trường được bảo vệ**: đánh dấu server chỉ xem, hoặc phải gõ tên trước khi ghi. Áp dụng cho cả giao diện, API và dòng lệnh.
+- **Quy tắc cột**: bỏ qua cột, hoặc che email, số điện thoại và dữ liệu nhạy cảm khi chép từ production về test.
+- **Giao diện tiếng Anh**, cho cả báo cáo và dòng lệnh.
+
+### Thay đổi
+- API ghi (`/api/schema/deploy`, `/api/data/apply`, `/api/execute`) có thể trả lỗi với `errorCode`: `drift`, `confirm`, `readonly`. Xem [docs/api.md](docs/api.md).
+
 ## 4.3.0
 
 ### Thêm mới

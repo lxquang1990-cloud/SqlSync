@@ -3,7 +3,7 @@
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => s == null ? '' : String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const fmt = n => n == null ? '' : Number(n).toLocaleString('vi-VN');
+const fmt = n => n == null ? '' : Number(n).toLocaleString(LOCALE);
 const store = {
   get(k) { try { return JSON.parse(localStorage.getItem('sqlsync.' + k)); } catch { return null; } },
   set(k, v) { try { localStorage.setItem('sqlsync.' + k, JSON.stringify(v)); } catch { } }
@@ -23,9 +23,11 @@ function toast(msg, err = false) {
   t.textContent = msg; t.className = 'toast' + (err ? ' err' : '');
   clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.add('hidden'), err ? 8000 : 3500);
 }
+/** Dịch một dòng log, giữ nguyên giờ ở đầu dòng. */
+const tl = l => l.replace(/^(\[[\d:]+\] )?(\s*)([\s\S]*)$/, (_, a, b, c) => (a || '') + b + I18N.t(c));
 function logAll(ls) {
   if (!ls.length) return;
-  const el = $('#logAll'); el.textContent += ls.join('\n') + '\n'; el.scrollTop = el.scrollHeight;
+  const el = $('#logAll'); el.textContent += ls.map(tl).join('\n') + '\n'; el.scrollTop = el.scrollHeight;
 }
 
 /* ===================================================== NGUỒN (DB / SNAPSHOT / SCRIPTS) */
@@ -113,7 +115,7 @@ function saveConns() {
     }
     store.set('side.' + side, s);
   }
-  updateDirLabel();
+  updateDirLabel(); updateEnvTags();
 }
 function specLabel(s) {
   if (s.kind === 'snapshot') return '📸 ' + (s.path || '?').split(/[\\/]/).pop();
@@ -195,7 +197,7 @@ async function loadSnapshots(report) {
     for (const side of ['source', 'target']) {
       const sel = $('[data-f=snapList]', SIDES[side]), cur = sel.value || (store.get('side.' + side) || {}).path;
       sel.innerHTML = '<option value="">— chọn snapshot đã lưu —</option>' + list.map(s =>
-        `<option value="${esc(s.path)}">${esc(s.name)} · ${new Date(s.date).toLocaleString('vi-VN')}</option>`).join('');
+        `<option value="${esc(s.path)}">${esc(s.name)} · ${new Date(s.date).toLocaleString(LOCALE)}</option>`).join('');
       if (cur && list.some(s => s.path === cur) && !$('[data-f=snapPath]', SIDES[side]).value.trim()) sel.value = cur;
     }
     return list.length;
@@ -246,7 +248,7 @@ async function runJob(title, startPromise) {
     while (true) {
       const j = await api(`/api/jobs/${jobId}?log=${n}`);
       n = j.logCount;
-      if (j.log.length) { $('#pLog').textContent += j.log.join('\n') + '\n'; $('#pLog').scrollTop = 1e9; logAll(j.log); }
+      if (j.log.length) { $('#pLog').textContent += j.log.map(tl).join('\n') + '\n'; $('#pLog').scrollTop = 1e9; logAll(j.log); }
       $('#pBar').style.width = Math.round((j.progress || 0) * 100) + '%';
       $('#pMsg').textContent = j.message || '';
       if (j.status === 'done') return j.result;
@@ -270,29 +272,37 @@ function confirmTarget(text, word) {
     $$('[data-close]', m).forEach(b => b.onclick = () => { m.classList.add('hidden'); resolve(false); });
   });
 }
-/** Chạy thao tác ghi; nếu Target đã thay đổi sau lần so sánh thì hỏi: so sánh lại hay vẫn chạy. */
+/** Chạy thao tác ghi. start(force, ack) gửi yêu cầu. Hỏi thêm khi Target đã thay đổi hoặc thuộc môi trường được bảo vệ. */
 async function runWrite(title, start, recompare) {
-  try { return await runJob(title, start(false)); }
-  catch (e) {
-    if (e.code !== 'drift') throw e;
-    const m = $('#mDrift');
-    $('#dfText').textContent = e.message;
-    $('#dfList').innerHTML = (e.data || []).map(x => `<tr><td class="nm">${esc(x.table)}</td><td>${esc(x.before)}</td><td>${esc(x.now)}</td></tr>`).join('');
-    m.classList.remove('hidden');
-    const act = await new Promise(res => {
-      $('#dfRe').onclick = () => res('re'); $('#dfForce').onclick = () => res('force');
-      $$('[data-close]', m).forEach(b => b.onclick = () => res(null));
-    });
-    m.classList.add('hidden');
-    if (act === 'force') return await runJob(title, start(true));
-    if (act === 're') await recompare();
-    return null;
+  let force = false, ack = null;
+  while (true) {
+    try { return await runJob(title, start(force, ack)); }
+    catch (e) {
+      if (e.code === 'confirm') {
+        const r = await prompt2('Môi trường được bảo vệ', e.message, '', null, ack != null ? 'Tên chưa đúng, hãy gõ lại.' : `Gõ ${e.data.name} để tiếp tục.`);
+        if (!r) return null;
+        ack = r.value; continue;
+      }
+      if (e.code !== 'drift') throw e;
+      const m = $('#mDrift');
+      $('#dfText').textContent = e.message;
+      $('#dfList').innerHTML = (e.data || []).map(x => `<tr><td class="nm">${esc(x.table)}</td><td>${esc(x.before)}</td><td>${esc(x.now)}</td></tr>`).join('');
+      m.classList.remove('hidden');
+      const act = await new Promise(res => {
+        $('#dfRe').onclick = () => res('re'); $('#dfForce').onclick = () => res('force');
+        $$('[data-close]', m).forEach(b => b.onclick = () => res(null));
+      });
+      m.classList.add('hidden');
+      if (act === 'force') { force = true; continue; }
+      if (act === 're') await recompare();
+      return null;
+    }
   }
 }
-function prompt2(title, text, value, chkLabel) {
+function prompt2(title, text, value, chkLabel, hint) {
   return new Promise(resolve => {
     const m = $('#mPrompt');
-    $('#prTitle').textContent = title; $('#prText').textContent = text || ''; $('#prInput').value = value || '';
+    $('#prTitle').textContent = title; $('#prText').textContent = text || ''; $('#prHint').textContent = hint || ''; $('#prInput').value = value || '';
     $('#prChkWrap').classList.toggle('hidden', !chkLabel); $('#prChkLbl').textContent = chkLabel || ''; $('#prChk').checked = false;
     m.classList.remove('hidden'); $('#prInput').focus();
     const ok = () => { const v = $('#prInput').value.trim(); if (!v) return; m.classList.add('hidden'); resolve({ value: v, checked: $('#prChk').checked }); };
@@ -362,7 +372,7 @@ $('#sRun').addEventListener('click', async () => {
   $('#mScript').classList.add('hidden');
   try {
     const ctx = scriptCtx, tx = $('#sTx').checked;
-    if (!await runWrite('Thực thi script trên Target', force => api('/api/execute', { file: ctx.file, compareId: ctx.compareId, useTransaction: tx, force }), ctx.after)) return;
+    if (!await runWrite('Thực thi script trên Target', (force, ack) => api('/api/execute', { file: ctx.file, compareId: ctx.compareId, useTransaction: tx, force, ack }), ctx.after)) return;
     toast('✓ Thực thi thành công – đang so sánh lại'); await scriptCtx.after?.();
   } catch (e) { toast('Thực thi lỗi: ' + e.message, true); }
 });
@@ -462,7 +472,7 @@ $('#tHead').addEventListener('click', e => { (TS.list || []).filter(tMatch).forE
 $('#tReload').addEventListener('click', async e => {
   if (!await busy(e.currentTarget, loadTableList)) return;
   TS.listFor = JSON.stringify([getSpec('source'), getSpec('target')]); renderTables(); updateTableBadge();
-  $('#tHint').textContent = `Đã tải lại ${TS.list.length} bảng lúc ${new Date().toLocaleTimeString('vi-VN')}`;
+  $('#tHint').textContent = `Đã tải lại ${TS.list.length} bảng lúc ${new Date().toLocaleTimeString(LOCALE)}`;
 });
 $('#tClear').addEventListener('click', () => { TS.draft.clear(); renderTables(); });
 $('#tApply').addEventListener('click', () => {
@@ -523,8 +533,8 @@ function setSchemaResult(r) {
   $('#schemaTypeFilter').innerHTML = '<option value="">Tất cả loại</option>' + types.map(t => `<option>${t}</option>`).join('');
   S.type = '';
   $('#schemaDetail').classList.add('hidden');
-  $('#repHtml').href = `/api/schema/report/${r.compareId}?format=html`;
-  $('#repXlsx').href = `/api/schema/report/${r.compareId}?format=xlsx`;
+  $('#repHtml').href = `/api/schema/report/${r.compareId}?format=html&lang=${LANG}`;
+  $('#repXlsx').href = `/api/schema/report/${r.compareId}?format=xlsx&lang=${LANG}`;
   $('#schemaReports').classList.remove('hidden');
   renderSchema();
 }
@@ -684,7 +694,7 @@ $('#wDeploy').addEventListener('click', async () => {
     (kind === 'db' && $('#wTx').checked ? '<br>Chạy trong transaction – lỗi sẽ rollback toàn bộ.' : ''), word)) return;
   $('#mDeploy').classList.add('hidden');
   try {
-    const dr = await runWrite('Triển khai cấu trúc', force => api('/api/schema/deploy', { force, compareId: S.res.compareId, ids: W.finalIds, file: W.script?.file, useTransaction: $('#wTx').checked, backup: $('#oBackupBeforeDeploy').value, rollback: $('#oGenerateRollback').checked }), compareSchema);
+    const dr = await runWrite('Triển khai cấu trúc', (force, ack) => api('/api/schema/deploy', { force, ack, compareId: S.res.compareId, ids: W.finalIds, file: W.script?.file, useTransaction: $('#wTx').checked, backup: $('#oBackupBeforeDeploy').value, rollback: $('#oGenerateRollback').checked }), compareSchema);
     if (!dr) return;
     showDone('✓ Triển khai cấu trúc thành công', dr);
     await compareSchema();
@@ -713,7 +723,7 @@ function dataOptions() {
     disableForeignKeys: $('#dDisableFk').checked, disableTriggers: $('#dDisableTrg').checked, reseedIdentity: $('#dReseed').checked,
     batchSize: +$('#dBatch').value || 500, filter: getFilter(), tables: [...TS.sel],
     applyMode: $('#dApplyMode').value, generateRollback: $('#dRollback').checked,
-    rowFilters: D.rowFilters || {}, rowSelections: D.rowSel ? rowSelectionsPayload() : {}
+    columnRules: lines($('#dRules').value), rowFilters: D.rowFilters || {}, rowSelections: D.rowSel ? rowSelectionsPayload() : {}
   };
 }
 function setDataOptions(o = {}) {
@@ -722,8 +732,11 @@ function setDataOptions(o = {}) {
   if (o.batchSize) $('#dBatch').value = o.batchSize;
   if (o.applyMode) $('#dApplyMode').value = o.applyMode;
   if (o.generateRollback !== undefined) $('#dRollback').checked = o.generateRollback;
+  if (o.columnRules) { $('#dRules').value = o.columnRules.join('\n'); updateRules(); }
   if (o.rowFilters) { D.rowFilters = o.rowFilters; saveRowFilters(); }
 }
+function updateRules() { const l = lines($('#dRules').value).filter(x => !x.startsWith('#')); $('#ruleCount').textContent = l.length || ''; store.set('columnRules', $('#dRules').value); }
+$('#dRules').addEventListener('input', updateRules);
 $('#btnDataCompare').addEventListener('click', compareData);
 async function compareData() {
   const source = validSpec('source'), target = validSpec('target');
@@ -738,7 +751,7 @@ async function compareData() {
 function setDataResult(r) {
   D.res = r; D.active = null; D.rowSel = {};
   D.sel = new Set(r.tables.filter(t => t.status === 'Different').map(t => t.key));
-  $('#drepHtml').href = `/api/data/report/${r.compareId}?format=html`; $('#drepXlsx').href = `/api/data/report/${r.compareId}?format=xlsx`;
+  $('#drepHtml').href = `/api/data/report/${r.compareId}?format=html&lang=${LANG}`; $('#drepXlsx').href = `/api/data/report/${r.compareId}?format=xlsx&lang=${LANG}`;
   $('#dataReports').classList.remove('hidden');
   $('#dataDetail').classList.add('hidden');
   renderData();
@@ -926,11 +939,89 @@ $('#btnDataSync').addEventListener('click', async () => {
     ${o.syncInserts ? `INSERT ${s('onlyInSource')}` : ''} ${o.syncUpdates ? `· UPDATE ${s('different')}` : ''} ${o.syncDeletes ? `· <span class="warn">DELETE ${s('onlyInTarget')}</span>` : ''} dòng.
     ${$('#dTx').checked ? '<br>Chạy trong transaction – lỗi sẽ rollback toàn bộ.' : ''}`, ctx.targetDb)) return;
   try {
-    const dr = await runWrite('Đồng bộ dữ liệu', force => api('/api/data/apply', { force, compareId: D.res.compareId, tables: [...D.sel], options: o, useTransaction: $('#dTx').checked }), compareData);
+    const dr = await runWrite('Đồng bộ dữ liệu', (force, ack) => api('/api/data/apply', { force, ack, compareId: D.res.compareId, tables: [...D.sel], options: o, useTransaction: $('#dTx').checked }), compareData);
     if (!dr) return;
     showDone('✓ Đồng bộ dữ liệu thành công', dr); await compareData();
   } catch (e) { toast('Đồng bộ lỗi: ' + e.message, true); }
 });
+
+/* ===================================================== MÔI TRƯỜNG ĐƯỢC BẢO VỆ */
+let envTimer;
+function updateEnvTags() {
+  clearTimeout(envTimer);
+  envTimer = setTimeout(async () => {
+    for (const side of ['source', 'target']) {
+      const el = $('.envtag', SIDES[side]); let env = null;
+      const s = getSpec(side);
+      if (s.kind === 'db' && (s.conn.server || s.conn.connectionString)) try { env = (await api('/api/environments/match', s.conn)).env; } catch { }
+      el.classList.toggle('hidden', !env);
+      if (env) { el.textContent = '🛡 ' + env.name; el.className = 'envtag ' + env.mode; el.title = env.mode === 'readonly' ? 'Chỉ xem: SqlSync không ghi vào đây' : 'Phải gõ tên môi trường trước khi ghi'; }
+    }
+  }, 150);
+}
+function envRow(r = {}) {
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<td><input data-e="name" placeholder="PRODUCTION" value="${esc(r.name || '')}"></td><td><input data-e="server" class="nm" placeholder="10.0.0.5* hoặc PROD-SQL*" value="${esc(r.server || '')}"></td>
+    <td><input data-e="database" class="nm" placeholder="*" value="${esc(r.database || '')}"></td>
+    <td><select data-e="mode"><option value="confirm">Phải gõ tên để xác nhận</option><option value="readonly">Chặn (chỉ xem)</option></select></td><td><button class="btn ghost sm" title="Xóa dòng này">🗑</button></td>`;
+  $('select', tr).value = r.mode || 'confirm';
+  $('button', tr).onclick = () => tr.remove();
+  $('#eGrid tbody').appendChild(tr);
+  return tr;
+}
+$('#btnEnv').addEventListener('click', async () => {
+  try {
+    const l = await api('/api/environments');
+    $('#eGrid tbody').innerHTML = ''; l.forEach(envRow);
+    if (!l.length) envRow({ server: getConn('target').server });
+    $('#mEnv').classList.remove('hidden');
+  } catch (e) { toast(e.message, true); }
+});
+$('#eAdd').addEventListener('click', () => $('input', envRow()).focus());
+$('#eSave').addEventListener('click', async () => {
+  const rules = $$('#eGrid tbody tr').map(tr => Object.fromEntries($$('[data-e]', tr).map(i => [i.dataset.e, i.value.trim()]))).filter(r => r.name || r.server || r.database);
+  try { await api('/api/environments', rules, 'PUT'); $('#mEnv').classList.add('hidden'); updateEnvTags(); toast('Đã lưu môi trường được bảo vệ'); }
+  catch (e) { toast(e.message, true); }
+});
+
+/* ===================================================== LỊCH SỬ */
+const H = { list: [] };
+const H_KIND = { schema: 'Cấu trúc', data: 'Dữ liệu', script: 'Chạy script', rollback: 'Hoàn tác' };
+async function loadHistory() {
+  try { H.list = await api('/api/history'); renderHistory(); } catch (e) { toast(e.message, true); }
+}
+function renderHistory() {
+  const q = $('#hSearch').value.trim().toLowerCase();
+  const file = f => f ? `<a href="/api/files/${encodeURIComponent(f)}" download="${esc(f)}">${esc(f)}</a>` : '';
+  const rows = H.list.filter(({ entry: e }) => !q || [e.server, e.database, e.source, e.environment, e.user, ...e.items].join(' ').toLowerCase().includes(q));
+  $('#hGrid tbody').innerHTML = rows.map(({ entry: e, canRollback }) => `<tr data-h="${e.id}">
+      <td>${new Date(e.time).toLocaleString(LOCALE)}<div class="muted small">${e.seconds}s</div></td>
+      <td>${H_KIND[e.kind] || e.kind}</td>
+      <td><span class="nm">${esc(e.server)} / ${esc(e.database)}</span>${e.environment ? ` <span class="envtag">🛡 ${esc(e.environment)}</span>` : ''}${e.source ? `<div class="muted small">từ <span class="nm">${esc(e.source)}</span></div>` : ''}</td>
+      <td><span class="nm">${e.kind === 'schema' || e.kind === 'data' ? esc(e.summary) : ''}</span>${e.items.length ? `<details><summary>${e.kind === 'data' ? `${e.items.length} bảng` : `${e.items.length} đối tượng`}</summary><div class="items nm">${e.items.map(esc).join('<br>')}</div></details>` : ''}
+        <div class="small nm">${[file(e.script), file(e.rollback)].filter(Boolean).join('<br>')}</div></td>
+      <td>${e.status === 'done' ? (e.rolledBackBy ? '<span class="badge b-Identical">Đã hoàn tác</span>' : '<span class="badge b-OnlyInSource">Thành công</span>') : `<span class="badge b-OnlyInTarget">Lỗi</span><details><summary>Chi tiết</summary><div class="items">${esc(e.error)}</div></details>`}</td>
+      <td>${esc(e.user)}<div class="muted small">${esc(e.machine)} · ${e.via === 'cli' ? 'dòng lệnh' : 'giao diện'}</div></td>
+      <td>${canRollback ? '<button class="btn ghost sm" data-rb>↶ Hoàn tác</button>' : ''}</td></tr>`).join('')
+    || '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px">Chưa có lần đồng bộ nào.</td></tr>';
+  $$('#hGrid [data-rb]').forEach(b => b.onclick = () => rollbackEntry(b.closest('tr').dataset.h));
+}
+async function rollbackEntry(id) {
+  const { entry: e } = H.list.find(x => x.entry.id === id);
+  const later = H.list.filter(x => x.entry.time > e.time && x.entry.status === 'done' && x.entry.server === e.server && x.entry.database === e.database && !x.entry.rolledBackBy && x.entry.kind !== 'rollback').length;
+  const t = getSpec('target');
+  if (t.kind !== 'db' || (!t.conn.server && !t.conn.connectionString)) { toast('Nhập kết nối Target của database cần hoàn tác trước.', true); return; }
+  if (!await confirmTarget(`Hoàn tác lần đồng bộ lúc <b>${new Date(e.time).toLocaleString(LOCALE)}</b> trên <b>${esc(e.server)} / ${esc(e.database)}</b>.` +
+    (later ? `<br><span class="warn">⚠ Có ${later} lần đồng bộ mới hơn trên database này. Nên hoàn tác lần mới nhất trước.</span>` : '') +
+    (e.kind === 'schema' ? '<br>Dữ liệu của cột hoặc bảng đã bị DROP không khôi phục được bằng script này.' : '<br>Các dòng này sẽ trở về giá trị cũ, kể cả khi đã được sửa sau đó.'), e.database)) return;
+  try {
+    const r = await runWrite('Hoàn tác', (force, ack) => api(`/api/history/${id}/rollback`, { target: t.conn, ack }), async () => { });
+    if (r) toast('✓ Đã hoàn tác'); await loadHistory();
+  } catch (x) { toast('Hoàn tác lỗi: ' + x.message, true); loadHistory(); }
+}
+$('#hReload').addEventListener('click', e => busy(e.currentTarget, loadHistory));
+$('#hSearch').addEventListener('input', renderHistory);
+$('.tab[data-tab=history]').addEventListener('click', loadHistory);
 
 /* ===================================================== GIỮ KẾT QUẢ SAU KHI F5 */
 // Kết quả nằm ở server; tab trình duyệt chỉ nhớ mã phiên và lựa chọn (sessionStorage: riêng từng tab, mất khi đóng tab)
@@ -1001,7 +1092,7 @@ async function openProject() {
 }
 $('#btnProjDel').addEventListener('click', async () => {
   const name = $('#projSelect').value; if (!name) return;
-  if (!confirm(`Xóa project "${name}"?`)) return;
+  if (!confirm(I18N.t(`Xóa project "${name}"?`))) return;
   await api('/api/projects/' + encodeURIComponent(name), undefined, 'DELETE');
   store.set('project', ''); loadProjects(''); toast('Đã xóa project');
 });
@@ -1019,6 +1110,7 @@ function resetResults() {
   await loadSnapshots();
   for (const side of ['source', 'target']) { const s = store.get('side.' + side); if (s) setSpec(side, s); }
   await loadProjects();
-  updateDirLabel();
+  $('#dRules').value = store.get('columnRules') || ''; updateRules();
+  updateDirLabel(); updateEnvTags();
   await restoreSession();
 })();

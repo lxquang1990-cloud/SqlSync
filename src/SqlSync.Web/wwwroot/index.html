@@ -20,6 +20,9 @@
     <button class="btn ghost sm" id="btnProjSave" title="Lưu kết nối + tùy chọn + bộ lọc">Lưu</button>
     <button class="btn ghost sm" id="btnProjSaveAs">Lưu thành…</button>
     <button class="btn ghost sm" id="btnProjDel" title="Xóa project">🗑</button>
+    <span class="vsep"></span>
+    <button class="btn ghost sm" id="btnEnv" title="Đánh dấu server chỉ xem hoặc cần xác nhận khi ghi">🛡 Môi trường</button>
+    <button class="btn ghost sm" id="btnLang" title="Đổi ngôn ngữ / Change language">EN</button>
   </div>
 </header>
 
@@ -27,12 +30,12 @@
   <!-- ============ NGUỒN SO SÁNH ============ -->
   <section class="conns">
     <div class="conn card" id="conn-src" data-side="source">
-      <div class="conn-h"><span class="tag src">SOURCE</span><span class="hint">nguồn chuẩn</span><span class="status" data-f="status"></span></div>
+      <div class="conn-h"><span class="tag src">SOURCE</span><span class="hint">nguồn chuẩn</span><span class="envtag hidden"></span><span class="status" data-f="status"></span></div>
       <div class="conn-body"></div>
     </div>
     <button class="swap" id="btnSwap" title="Đảo chiều Source ↔ Target">⇄</button>
     <div class="conn card" id="conn-tgt" data-side="target">
-      <div class="conn-h"><span class="tag tgt">TARGET</span><span class="hint">sẽ được cập nhật</span><span class="status" data-f="status"></span></div>
+      <div class="conn-h"><span class="tag tgt">TARGET</span><span class="hint">sẽ được cập nhật</span><span class="envtag hidden"></span><span class="status" data-f="status"></span></div>
       <div class="conn-body"></div>
     </div>
   </section>
@@ -82,6 +85,7 @@
   <nav class="tabs">
     <button class="tab active" data-tab="schema">1. Cấu trúc <small>(Schema Compare)</small></button>
     <button class="tab" data-tab="data">2. Dữ liệu <small>(Data Compare)</small></button>
+    <button class="tab" data-tab="history">Lịch sử</button>
     <button class="tab" data-tab="log">Nhật ký</button>
   </nav>
 
@@ -204,11 +208,23 @@
           <select id="dApplyMode"><option value="bulk">SqlBulkCopy + set-based (nhanh)</option><option value="script">Script từng câu lệnh</option></select></label>
         <label class="chk"><input type="checkbox" id="dRollback" checked> Sinh script rollback</label>
       </div>
+      <button class="btn ghost" data-toggle="pnlRules">▤ Quy tắc cột <span class="cnt" id="ruleCount"></span></button>
       <span class="grow"></span>
       <span class="reportbtns hidden" id="dataReports">
         <a class="btn ghost sm" id="drepHtml" target="_blank">📄 HTML</a>
         <a class="btn ghost sm" id="drepXlsx">📊 Excel</a>
       </span>
+    </div>
+    <div class="card panelbox hidden" id="pnlRules">
+      <div class="rulegrid">
+        <label>Mỗi dòng một quy tắc: cột = hành động<textarea id="dRules" rows="6" spellcheck="false" placeholder="*.UpdatedAt = ignore&#10;dbo.Customers.Email = email&#10;Customers.Phone = phone"></textarea></label>
+        <table class="grid"><tbody>
+          <tr><td><code>ignore</code></td><td>Không so sánh và không UPDATE cột này. Dòng mới vẫn lấy giá trị của Source.</td></tr>
+          <tr><td><code>email</code> <code>phone</code> <code>hash</code></td><td>Thay giá trị thật bằng giá trị giả ổn định trước khi so sánh và ghi. Cùng giá trị thật luôn ra cùng giá trị giả.</td></tr>
+          <tr><td><code>null</code> <code>fixed:…</code></td><td>Xóa giá trị, hoặc thay bằng một giá trị cố định.</td></tr>
+        </tbody></table>
+      </div>
+      <div class="muted small">Dùng wildcard * và ?. Quy tắc khớp đầu tiên được áp dụng. Bấm So sánh dữ liệu để dùng quy tắc mới.</div>
     </div>
     <div class="note">💡 Cần Source và Target là <b>Database</b>. Nên đồng bộ <b>cấu trúc</b> trước. Khóa so sánh: Primary Key → Unique index → tự chọn; bảng không có khóa so sánh toàn dòng. Bộ lọc ở tab Cấu trúc cũng áp dụng ở đây.</div>
 
@@ -233,6 +249,16 @@
       </div>
     </div>
     <div class="empty" id="dataEmpty"><div class="big">▦</div>Bấm <b>So sánh dữ liệu</b> để so sánh từng bảng có ở cả hai database.</div>
+  </section>
+
+  <!-- ============ HISTORY ============ -->
+  <section class="panel hidden" id="tab-history">
+    <div class="card">
+      <div class="filters"><input id="hSearch" placeholder="🔍 Tìm theo server, database, đối tượng…"><span class="grow"></span><button class="btn ghost sm" id="hReload">↻ Tải lại</button></div>
+      <div class="tablewrap" style="max-height:none"><table class="grid" id="hGrid">
+        <thead><tr><th>Thời gian</th><th>Loại</th><th>Target</th><th>Thay đổi</th><th>Kết quả</th><th>Người chạy</th><th></th></tr></thead><tbody></tbody>
+      </table></div>
+    </div>
   </section>
 
   <!-- ============ LOG ============ -->
@@ -308,11 +334,21 @@
   </div>
 </div>
 
+<div class="modal hidden" id="mEnv">
+  <div class="box wide" style="max-width:860px">
+    <div class="mh"><h3>Môi trường được bảo vệ</h3><button class="x" data-close>✕</button></div>
+    <p class="muted">Áp dụng cho mọi thao tác ghi: giao diện, API và dòng lệnh. Khớp theo địa chỉ đang nhập và theo tên thật của server (@@SERVERNAME).</p>
+    <div class="tablewrap" style="max-height:50vh"><table class="grid" id="eGrid"><thead><tr><th>Tên</th><th>Server (wildcard)</th><th>Database (wildcard)</th><th>Khi ghi</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="row-end"><button class="btn ghost" id="eAdd">+ Thêm môi trường</button><span class="grow"></span><button class="btn ghost" data-close>Hủy</button><button class="btn primary" id="eSave">Lưu</button></div>
+  </div>
+</div>
+
 <div class="modal hidden" id="mPrompt">
   <div class="box">
     <h3 id="prTitle"></h3>
     <p class="muted" id="prText"></p>
     <input id="prInput" autocomplete="off">
+    <div class="small warn" id="prHint"></div>
     <label class="chk hidden" id="prChkWrap"><input type="checkbox" id="prChk"> <span id="prChkLbl"></span></label>
     <div class="row-end"><button class="btn ghost" data-close>Hủy</button><button class="btn primary" id="prOk">OK</button></div>
   </div>
@@ -357,6 +393,7 @@
 </div>
 
 <div class="toast hidden" id="toast"></div>
+<script src="i18n.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

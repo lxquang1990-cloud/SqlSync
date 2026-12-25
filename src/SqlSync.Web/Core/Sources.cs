@@ -37,6 +37,7 @@ public static class ModelLoader
                 var shadow = !string.IsNullOrWhiteSpace(spec.Conn?.Server) || !string.IsNullOrWhiteSpace(spec.Conn?.ConnectionString)
                     ? spec.Conn : other?.Kind == "db" ? other.Conn : null;
                 if (shadow == null) throw new Exception("Thư mục script cần 1 SQL Server để dựng shadow database – nhập Server ở ô kết nối.");
+                Guard.CheckShadow(shadow);
                 return await ScriptFolder.ReadAsync(spec.Path, shadow, job, ct);
             default:
                 if (spec.Conn == null) throw new Exception("Thiếu thông tin kết nối.");

@@ -15,14 +15,19 @@ var projDir = Path.Combine(outDir, "projects");
 var reportDir = Path.Combine(outDir, "reports");
 foreach (var d in new[] { outDir, snapDir, projDir, reportDir }) Directory.CreateDirectory(d);
 
+Guard.Init(Path.Combine(outDir, "environments.json"));
+Tr.Init(contentRoot);
+History.Init(Path.Combine(outDir, "history.jsonl"));
 // Khóa mã hóa mật khẩu trong project: lưu theo user profile (Windows: thêm DPAPI)
-var dp = builder.Services.AddDataProtection().SetApplicationName("SqlSync")
-    .PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SqlSync", "keys")));
-if (OperatingSystem.IsWindows()) dp.ProtectKeysWithDpapi();
+var protection = DataProtectionProvider.Create(new DirectoryInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SqlSync", "keys")),
+    c => { c.SetApplicationName("SqlSync"); if (OperatingSystem.IsWindows()) c.ProtectKeysWithDpapi(); });
+
+if (args.Length > 0 && !args[0].StartsWith('-')) return await Cli.RunAsync(args, outDir, snapDir, new ProjectStore(projDir, protection));
 
 builder.Services.AddSingleton<JobManager>();
 builder.Services.AddSingleton<SessionStore>();
-builder.Services.AddSingleton(sp => new ProjectStore(projDir, sp.GetRequiredService<IDataProtectionProvider>()));
+builder.Services.AddSingleton(new ProjectStore(projDir, protection));
+builder.Services.AddSingleton(new Operations(outDir, snapDir));
 builder.Logging.SetMinimumLevel(LogLevel.Warning);
 
 var app = builder.Build();
@@ -30,8 +35,9 @@ app.UseDefaultFiles();
 // no-cache = luôn hỏi lại server (ETag -> 304), để không dùng giao diện cũ sau khi nâng cấp
 app.UseStaticFiles(new StaticFileOptions { OnPrepareResponse = c => c.Context.Response.Headers.CacheControl = "no-cache" });
 
-string Safe(string s) => string.Concat((s ?? "db").Select(ch => char.IsLetterOrDigit(ch) || ch is '_' or '-' ? ch : '_'));
-string NewFile(string kind, string tgtDb, string ext = ".sql") => Path.Combine(outDir, $"{kind}_{Safe(tgtDb)}_{DateTime.Now:yyyyMMdd_HHmmss}{ext}");
+string Safe(string s) => Operations.Safe(s);
+var ops = app.Services.GetRequiredService<Operations>();
+string NewFile(string kind, string tgtDb) => ops.NewFile(kind, tgtDb);
 object FileInfoResult(string path, int previewChars = 300_000)
 {
     var fi = new FileInfo(path);
@@ -225,77 +231,57 @@ app.MapPost("/api/schema/review", (SchemaScriptRequest req, JobManager jm, Sessi
     return Results.Ok(new { jobId = job.Id });
 });
 
-app.MapPost("/api/schema/deploy", (DeployRequest req, JobManager jm, SessionStore st) =>
+app.MapPost("/api/schema/deploy", (DeployRequest req, JobManager jm, SessionStore st, Operations op) =>
 {
     if (!st.Schema.TryGetValue(req.CompareId ?? "", out var res)) return Results.BadRequest(new { error = "Phiên so sánh không còn – hãy so sánh lại." });
     st.SchemaSpecs.TryGetValue(res.Id, out var specs);
     if (req.Backup != null) res.Options.BackupBeforeDeploy = req.Backup;
     if (req.Rollback != null) res.Options.GenerateRollback = req.Rollback.Value;
-    var job = jm.Start("schema-deploy", async (job, ct) =>
-    {
-        var ids = new HashSet<string>(req.Ids ?? res.Items.Where(i => i.Status != DiffStatus.Identical).Select(i => i.Id));
-        if (res.Options.IncludeDependencies) ids.UnionWith(SchemaComparer.ExpandSelection(res, ids).Keys);
-        switch (specs.Tgt?.Kind)
-        {
-            case "scripts":
-                foreach (var l in ScriptFolder.Deploy(res, ids, specs.Tgt.Path)) job.Log("  " + l);
-                return new { mode = "scripts", folder = specs.Tgt.Path };
-            case "db":
-                if (!req.Force) await Drift.CheckSchemaAsync(res, ids, specs.Tgt.Conn, job, ct);
-                string path = req.File != null ? Path.Combine(outDir, Path.GetFileName(req.File)) : null;
-                if (path == null || !File.Exists(path))
-                {
-                    path = NewFile("schema_sync", res.Target.Database);
-                    File.WriteAllText(path, SchemaComparer.GenerateScript(res, ids), new UTF8Encoding(true));
-                }
-                string rollback = null, backup = null;
-                if (res.Options.GenerateRollback)
-                {
-                    var rb = NewFile("rollback_schema", res.Target.Database);
-                    File.WriteAllText(rb, DeploySafety.SchemaRollback(res, ids), new UTF8Encoding(true));
-                    rollback = Path.GetFileName(rb);
-                    job.Log($"Đã sinh script rollback cấu trúc: {rollback}");
-                }
-                backup = await DeploySafety.BackupAsync(res.Options.BackupBeforeDeploy, specs.Tgt.Conn, snapDir, job, ct);
-                job.Log($"Triển khai {Path.GetFileName(path)} lên {specs.Tgt.Display()}");
-                var rows = await ScriptExecutor.ExecuteFileAsync(specs.Tgt.Conn, path, req.UseTransaction, job, ct);
-                return new { mode = "db", file = Path.GetFileName(path), rows, rollback, backup };
-            default:
-                throw new Exception("Target là snapshot – không thể triển khai. Hãy lưu script và chạy trên database thật.");
-        }
-    });
+    var job = jm.Start("schema-deploy", async (job, ct) => await op.DeploySchemaAsync(res, specs.Tgt, req.Ids, req.File, req.UseTransaction, req.Force, req.Ack, job, ct));
     return Results.Ok(new { jobId = job.Id });
 });
 
-app.MapGet("/api/schema/report/{compareId}", (string compareId, string format, bool? identical, SessionStore st) =>
+app.MapGet("/api/schema/report/{compareId}", (string compareId, string format, bool? identical, string lang, SessionStore st) =>
 {
     if (!st.Schema.TryGetValue(compareId, out var res)) return Results.NotFound();
     var baseName = $"schema_report_{Safe(res.Source.Database)}_vs_{Safe(res.Target.Database)}_{DateTime.Now:yyyyMMdd_HHmm}";
     if (format == "xlsx")
-        return Results.File(Reports.SchemaXlsx(res), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", baseName + ".xlsx");
-    return Results.File(Encoding.UTF8.GetBytes(Reports.SchemaHtml(res, identical ?? false)), "text/html", baseName + ".html");
+        return Results.File(Tr.For(lang)?.Xlsx(Reports.SchemaXlsx(res)) ?? Reports.SchemaXlsx(res), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", baseName + ".xlsx");
+    return Results.File(Encoding.UTF8.GetBytes(Tr.For(lang)?.Html(Reports.SchemaHtml(res, identical ?? false)) ?? Reports.SchemaHtml(res, identical ?? false)), "text/html", baseName + ".html");
 });
 
 // ------------------------------------------------------------------ Execute (script đã sinh)
-app.MapPost("/api/execute", (ExecuteRequest req, JobManager jm, SessionStore st) =>
+app.MapPost("/api/execute", (ExecuteRequest req, JobManager jm, SessionStore st, Operations op) =>
 {
-    var path = Path.Combine(outDir, Path.GetFileName(req.File ?? ""));
-    if (!File.Exists(path)) return Results.BadRequest(new { error = "Không tìm thấy file script." });
-    ConnInfo target = req.Target;
+    if (!File.Exists(Path.Combine(outDir, Path.GetFileName(req.File ?? "")))) return Results.BadRequest(new { error = "Không tìm thấy file script." });
+    ConnInfo target = req.Target; SchemaCompareResult sres = null;
+    if (req.CompareId != null) st.Schema.TryGetValue(req.CompareId, out sres);
     if (target == null && req.CompareId != null)
     {
         if (st.SchemaSpecs.TryGetValue(req.CompareId, out var c)) target = LiveConn(c.Tgt);
         else if (st.Data.TryGetValue(req.CompareId, out var d)) target = d.Target;
     }
     if (target == null) return Results.BadRequest(new { error = "Target không phải database live – chỉ có thể lưu script." });
-    var job = jm.Start("execute", async (job, ct) =>
-    {
-        if (!req.Force && req.CompareId != null && st.Schema.TryGetValue(req.CompareId, out var sres)) await Drift.CheckSchemaAsync(sres, null, target, job, ct);
-        job.Log($"Thực thi {Path.GetFileName(path)} trên {target.Display()}");
-        var rows = await ScriptExecutor.ExecuteFileAsync(target, path, req.UseTransaction, job, ct);
-        return new { rows };
-    });
+    var job = jm.Start("execute", async (job, ct) => new { rows = await op.ExecuteAsync(req.File, target, sres, req.UseTransaction, req.Force, req.Ack, job, ct) });
     return Results.Ok(new { jobId = job.Id });
+});
+
+// ------------------------------------------------------------------ Lịch sử & môi trường được bảo vệ
+app.MapGet("/api/history", (int? limit) => Results.Ok(History.List(limit is > 0 ? limit.Value : 500)
+    .Select(e => new { entry = e, canRollback = e.Status == "done" && e.Rollback != null && e.RolledBackBy == null && File.Exists(Path.Combine(outDir, e.Rollback)) })));
+app.MapPost("/api/history/{id}/rollback", (string id, RollbackRequest req, JobManager jm, Operations op) =>
+{
+    if (req.Target == null) return Results.BadRequest(new { error = "Thiếu kết nối Target." });
+    var job = jm.Start("rollback", async (job, ct) => new { rows = await op.RollbackAsync(id, req.Target, req.Ack, job, ct) });
+    return Results.Ok(new { jobId = job.Id });
+});
+app.MapGet("/api/environments", () => { try { return Results.Ok(Guard.Load()); } catch (Exception ex) { return Results.BadRequest(new { error = ex.Message }); } });
+app.MapPut("/api/environments", (List<EnvRule> rules) => { try { Guard.Save(rules ?? new()); return Results.Ok(new { ok = true }); } catch (Exception ex) { return Results.BadRequest(new { error = ex.Message }); } });
+// Gợi ý trên giao diện theo địa chỉ đang gõ, không kết nối. Việc chặn thật nằm ở Guard.CheckAsync.
+app.MapPost("/api/environments/match", (ConnInfo ci) =>
+{
+    try { var b = new SqlConnectionStringBuilder(ci.Build()); return Results.Ok(new { env = Guard.Match(b.InitialCatalog, b.DataSource) }); }
+    catch { return Results.Ok(new { env = (EnvRule)null }); }
 });
 
 // ------------------------------------------------------------------ Data
@@ -356,29 +342,21 @@ app.MapPost("/api/data/script", (DataScriptRequest req, JobManager jm, SessionSt
     return Results.Ok(new { jobId = job.Id });
 });
 
-app.MapPost("/api/data/apply", (DataScriptRequest req, JobManager jm, SessionStore st) =>
+app.MapPost("/api/data/apply", (DataScriptRequest req, JobManager jm, SessionStore st, Operations op) =>
 {
     if (!st.Data.TryGetValue(req.CompareId ?? "", out var res)) return Results.BadRequest(new { error = "Phiên so sánh không còn – hãy so sánh lại." });
     ApplyOverrides(res, req);
-    var job = jm.Start("data-apply", async (job, ct) =>
-    {
-        var rb = res.Options.GenerateRollback ? NewFile("rollback_data", res.TargetModel.Database) : null;
-        var path = NewFile("data_sync", res.TargetModel.Database);
-        job.Log($"Chế độ: {(res.Options.ApplyMode == "script" ? "script" : "SqlBulkCopy cho INSERT")}{(rb != null ? " · có sinh script rollback" : "")}");
-        var rows = await DataComparer.ApplyAsync(res, req.Tables, path, rb, req.UseTransaction, job, ct, req.Force);
-        if (rb != null) job.Log($"Script rollback dữ liệu: {Path.GetFileName(rb)}");
-        return new { file = Path.GetFileName(path), rows, rollback = rb == null ? null : Path.GetFileName(rb) };
-    });
+    var job = jm.Start("data-apply", async (job, ct) => await op.ApplyDataAsync(res, req.Tables, req.UseTransaction, req.Force, req.Ack, job, ct));
     return Results.Ok(new { jobId = job.Id });
 });
 
-app.MapGet("/api/data/report/{compareId}", (string compareId, string format, SessionStore st) =>
+app.MapGet("/api/data/report/{compareId}", (string compareId, string format, string lang, SessionStore st) =>
 {
     if (!st.Data.TryGetValue(compareId, out var res)) return Results.NotFound();
     var baseName = $"data_report_{Safe(res.SourceModel.Database)}_vs_{Safe(res.TargetModel.Database)}_{DateTime.Now:yyyyMMdd_HHmm}";
     if (format == "xlsx")
-        return Results.File(Reports.DataXlsx(res), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", baseName + ".xlsx");
-    return Results.File(Encoding.UTF8.GetBytes(Reports.DataHtml(res)), "text/html", baseName + ".html");
+        return Results.File(Tr.For(lang)?.Xlsx(Reports.DataXlsx(res)) ?? Reports.DataXlsx(res), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", baseName + ".xlsx");
+    return Results.File(Encoding.UTF8.GetBytes(Tr.For(lang)?.Html(Reports.DataHtml(res)) ?? Reports.DataHtml(res)), "text/html", baseName + ".html");
 });
 
 static void ApplyOverrides(DataCompareResult res, DataScriptRequest req)
@@ -426,15 +404,17 @@ app.Lifetime.ApplicationStarted.Register(() =>
 });
 
 app.Run();
+return 0;
 
 record TablesRequest(SourceSpec Source, SourceSpec Target);
 record SchemaCompareRequest(SourceSpec Source, SourceSpec Target, CompareOptions Options);
 record SchemaScriptRequest(string CompareId, List<string> Ids);
-record DeployRequest(string CompareId, List<string> Ids, string File, bool UseTransaction = true, string Backup = null, bool? Rollback = null, bool Force = false);
-record ExecuteRequest(string File, string CompareId, ConnInfo Target, bool UseTransaction = true, bool Force = false);
+record DeployRequest(string CompareId, List<string> Ids, string File, bool UseTransaction = true, string Backup = null, bool? Rollback = null, bool Force = false, string Ack = null);
+record ExecuteRequest(string File, string CompareId, ConnInfo Target, bool UseTransaction = true, bool Force = false, string Ack = null);
+record RollbackRequest(ConnInfo Target, string Ack = null);
 record DataCompareRequest(SourceSpec Source, SourceSpec Target, DataCompareOptions Options);
 record DataRecompareRequest(string CompareId, string Table, List<string> KeyColumns, string RowFilter = null);
 record DataRowsRequest(string CompareId, string Table, string Kind, string Q, int Offset, int Limit);
-record DataScriptRequest(string CompareId, List<string> Tables, DataCompareOptions Options, bool UseTransaction = true, bool Force = false);
+record DataScriptRequest(string CompareId, List<string> Tables, DataCompareOptions Options, bool UseTransaction = true, bool Force = false, string Ack = null);
 record SnapshotRequest(SourceSpec Source, string Path);
 record ExportRequest(SourceSpec Source, string Folder, bool Clean);
