@@ -37,6 +37,7 @@ public static class ModelLoader
                 var shadow = !string.IsNullOrWhiteSpace(spec.Conn?.Server) || !string.IsNullOrWhiteSpace(spec.Conn?.ConnectionString)
                     ? spec.Conn : other?.Kind == "db" ? other.Conn : null;
                 if (shadow == null) throw new Exception("Thư mục script cần 1 SQL Server để dựng shadow database – nhập Server ở ô kết nối.");
+                Guard.CheckShadow(shadow);
                 return await ScriptFolder.ReadAsync(spec.Path, shadow, job, ct);
             default:
                 if (spec.Conn == null) throw new Exception("Thiếu thông tin kết nối.");
@@ -75,6 +76,7 @@ public static class ScriptFolder
     // ------------------------------------------------------------------ path & script per object
     static string SafeName(string s) => string.Concat(s.Select(c => System.IO.Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
 
+    const string DdlTriggerDir = "Database Triggers";
     public static string DefaultPath(string type, string schema, string name) => type switch
     {
         "Schema" => System.IO.Path.Combine("Security", "Schemas", SafeName(name) + ".sql"),
@@ -82,6 +84,7 @@ public static class ScriptFolder
         "View" => System.IO.Path.Combine("Views", SafeName($"{schema}.{name}") + ".sql"),
         "Procedure" => System.IO.Path.Combine("Stored Procedures", SafeName($"{schema}.{name}") + ".sql"),
         "Function" => System.IO.Path.Combine("Functions", SafeName($"{schema}.{name}") + ".sql"),
+        "DdlTrigger" => System.IO.Path.Combine(DdlTriggerDir, SafeName(name) + ".sql"),
         "Trigger" => System.IO.Path.Combine("Triggers", SafeName($"{schema}.{name}") + ".sql"),
         "Sequence" => System.IO.Path.Combine("Sequences", SafeName($"{schema}.{name}") + ".sql"),
         "Synonym" => System.IO.Path.Combine("Synonyms", SafeName($"{schema}.{name}") + ".sql"),
@@ -114,6 +117,7 @@ public static class ScriptFolder
                 if (md.Definition == null) return $"-- {md.FullName}: WITH ENCRYPTION – không script được\n";
                 sb.Append(Ddl.ModuleBatch(md, md.Definition)).Append('\n');
                 foreach (var x in Ddl.ViewIndexes(md)) B(x);
+                if (md.Type == "DT" && md.IsDisabled) B($"DISABLE TRIGGER {md.FullName} ON DATABASE");
                 if (md.Type == "TR" && md.IsDisabled && md.ParentKey != null)
                     B($"DISABLE TRIGGER {md.FullName} ON {Ddl.Q(md.ParentSchema)}.{Ddl.Q(md.ParentName)}");
                 break;
@@ -198,7 +202,8 @@ public static class ScriptFolder
     public static async Task<DbModel> ReadAsync(string folder, ConnInfo shadowServer, Job job, CancellationToken ct)
     {
         if (!Directory.Exists(folder)) throw new DirectoryNotFoundException("Không tìm thấy thư mục: " + folder);
-        var files = Directory.GetFiles(folder, "*.sql", SearchOption.AllDirectories).OrderBy(f => f, CI).ToList();
+        var files = Directory.GetFiles(folder, "*.sql", SearchOption.AllDirectories)
+            .OrderBy(f => f.Contains(DdlTriggerDir, StringComparison.OrdinalIgnoreCase) ? 1 : 0).ThenBy(f => f, CI).ToList();   // DDL trigger tạo sau cùng để không chặn các lệnh khác
         job.Log($"Đọc thư mục script {folder}: {files.Count} file");
 
         // gom batch; batch chỉ gồm lệnh SET được gắn làm "pre" cho batch kế tiếp
@@ -305,6 +310,7 @@ public static class ScriptFolder
         var set = new HashSet<string>(CI);
         await SchemaReader.Q(cn, @"SELECT s.name + '.' + o.name FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id
               WHERE o.is_ms_shipped = 0 AND (o.parent_object_id = 0 OR o.type = 'TR')
+            UNION ALL SELECT N'DATABASE.' + name FROM sys.triggers WHERE parent_class = 0
             UNION ALL SELECT N'§' + name FROM sys.schemas WHERE schema_id BETWEEN 5 AND 16383
             UNION ALL SELECT N'type:' + SCHEMA_NAME(schema_id) + '.' + name FROM sys.types WHERE is_user_defined = 1", r => set.Add(r.GetString(0)), ct);
         return set;

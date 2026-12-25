@@ -27,6 +27,14 @@ const out = n => path.join(__dirname, n);
     await top('.tabs', 70); await p.waitForTimeout(200); await shot('data');
     await top('#dataDetail'); await p.waitForTimeout(200); await shot('rows');
     await p.evaluate(() => scrollTo(0, 0)); await p.click('#tab-data [data-pick-tables]'); await p.waitForSelector('#tGrid tbody tr'); await p.waitForTimeout(500); await shot('tables');
+    await p.click('#mTables [data-close]');
+    // 5.0: quy tắc cột, môi trường, lịch sử (cần đã có vài lần đồng bộ trong lịch sử)
+    await p.click('[data-toggle=pnlRules]'); await p.fill('#dRules', '*.UpdatedAt = ignore\nhr.Employee.Email = email\nhr.Employee.Salary = fixed:1000'); await p.click('#btnDataCompare'); await p.waitForTimeout(300); await idle();
+    await p.click('#dataGrid tbody tr[data-k="hr.Employee"]'); await p.waitForSelector('#rowGrid tbody tr[data-id]'); await p.waitForTimeout(400); await top('.tabs', 70); await p.waitForTimeout(200); await shot('rules');
+    await p.evaluate(() => scrollTo(0, 0)); await p.click('#btnEnv'); await p.waitForSelector('#mEnv:not(.hidden)'); await p.$$eval('#eGrid tbody tr', r => r.forEach(x => x.remove()));
+    for (const [n, s, d, m] of [['PRODUCTION', 'PROD-SQL*', '*', 'readonly'], ['STAGING', '10.0.0.5*', 'Erp*', 'confirm']]) { await p.click('#eAdd'); const r = p.locator('#eGrid tbody tr').last(); await r.locator('[data-e=name]').fill(n); await r.locator('[data-e=server]').fill(s); await r.locator('[data-e=database]').fill(d); await r.locator('[data-e=mode]').selectOption(m); }
+    await shot('environments'); await p.click('#mEnv [data-close]');
+    await p.click('.tab[data-tab=history]'); await p.waitForTimeout(500); await top('.tabs', 70); await p.waitForTimeout(200); await shot('history');
     await c.close();
   }
   await b.close();

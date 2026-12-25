@@ -25,7 +25,7 @@ public static class SqlValue
             case DateTimeOffset da when b is DateTimeOffset db:
                 return da.UtcDateTime.CompareTo(db.UtcDateTime);
         }
-        if (IsNumeric(a) && IsNumeric(b)) return ToDecimal(a).CompareTo(ToDecimal(b));
+        if (IsNumeric(a) && IsNumeric(b)) return CompareNum(a, b);
         if (a.GetType() == b.GetType() && a is IComparable c) return c.CompareTo(b);
         return string.CompareOrdinal(Convert.ToString(a, Inv), Convert.ToString(b, Inv));
     }
@@ -57,8 +57,19 @@ public static class SqlValue
         return a.Length.CompareTo(b.Length);
     }
 
-    public static bool IsNumeric(object o) => o is byte or short or int or long or decimal or double or float or sbyte or ushort or uint or ulong;
-    static decimal ToDecimal(object o) => o is double d ? (decimal)d : o is float f ? (decimal)f : Convert.ToDecimal(o, Inv);
+    public static bool IsNumeric(object o) => o is SqlDecimal or byte or short or int or long or decimal or double or float or sbyte or ushort or uint or ulong;
+    static decimal ToDecimal(object o) => Convert.ToDecimal(o, Inv);
+
+    static SqlDecimal ToSqlDecimal(object o) => o is SqlDecimal s ? s : o is double or float ? new SqlDecimal(Convert.ToDouble(o, Inv)) : new SqlDecimal(Convert.ToDecimal(o, Inv));
+
+    /// <summary>float/real so theo double (decimal làm tròn còn 15 chữ số và tràn với số lớn); decimal trên 28 chữ số so theo SqlDecimal.</summary>
+    static int CompareNum(object a, object b)
+    {
+        if (a is double or float || b is double or float) return Dbl(a).CompareTo(Dbl(b));
+        if (a is SqlDecimal || b is SqlDecimal) return ToSqlDecimal(a).CompareTo(ToSqlDecimal(b));
+        return ToDecimal(a).CompareTo(ToDecimal(b));
+    }
+    static double Dbl(object o) => o is SqlDecimal s ? s.ToDouble() : Convert.ToDouble(o, Inv);
 
     /// <summary>So sánh bằng giá trị (không phải khóa).</summary>
     public static bool ValueEquals(object a, object b)
@@ -72,33 +83,50 @@ public static class SqlValue
             case DateTimeOffset xa when b is DateTimeOffset xb: return xa.Equals(xb) && xa.Offset == xb.Offset;
         }
         if (a.GetType() == b.GetType()) return a.Equals(b);
-        if (IsNumeric(a) && IsNumeric(b))
-        {
-            try { return ToDecimal(a) == ToDecimal(b); } catch { return Convert.ToDouble(a, Inv) == Convert.ToDouble(b, Inv); }
-        }
+        if (IsNumeric(a) && IsNumeric(b)) return CompareNum(a, b) == 0;
         if (a is DateTime ta && b is DateTime tb) return ta == tb;
         return string.Equals(Convert.ToString(a, Inv), Convert.ToString(b, Inv), StringComparison.Ordinal);
     }
 
-    /// <summary>Chuỗi khóa chuẩn hóa (dùng cho chế độ hash fallback).</summary>
-    public static string KeyString(object[] row, int[] keyIdx)
+    /// <summary>Chuỗi khóa chuẩn hóa: như phép = của SQL Server, bỏ qua khoảng trắng cuối chuỗi.</summary>
+    public static string KeyString(object[] row, int[] keyIdx) => Join(row, keyIdx, exact: false);
+    /// <summary>Chuỗi nhận diện chính xác từng giá trị (bảng không có khóa, dấu vân tay thay đổi).</summary>
+    public static string ExactString(object[] row, int[] idx = null) => Join(row, idx ?? Enumerable.Range(0, row.Length).ToArray(), exact: true);
+
+    static string Join(object[] row, int[] idx, bool exact)
     {
         var sb = new StringBuilder();
-        foreach (var i in keyIdx)
+        foreach (var i in idx)
         {
             var v = row[i];
             sb.Append(v switch
             {
                 null => "\u0000",
-                string s => "s" + s.TrimEnd(' '),
+                string s => "s" + (exact ? s : s.TrimEnd(' ')),
                 byte[] b => "b" + Convert.ToHexString(b),
-                DateTimeOffset d => "o" + d.UtcDateTime.Ticks,
-                _ when IsNumeric(v) => "n" + ToDecimal(v).ToString(Inv),
+                DateTimeOffset d => "o" + d.UtcDateTime.Ticks + (exact ? "@" + d.Offset.TotalMinutes : ""),
+                double d => "d" + (d == 0 ? 0 : d).ToString("R", Inv),
+                float f => "d" + ((double)(f == 0 ? 0 : f)).ToString("R", Inv),
+                DateTime t => "t" + t.Ticks,
+                TimeSpan t => "t" + t.Ticks,
+                _ when IsNumeric(v) => "n" + NumText(v),
                 IFormattable f => "f" + f.ToString(null, Inv),
                 _ => "x" + v
             }).Append('\u0001');
         }
         return sb.ToString();
+    }
+    static string NumText(object v)
+    {
+        var s = v is SqlDecimal d ? d.ToString() : ToDecimal(v).ToString(Inv);   // 1.10 và 1.1 là một giá trị
+        return s.Contains('.') ? s.TrimEnd('0').TrimEnd('.') : s;
+    }
+
+    /// <summary>Hash 64-bit của một dòng thay đổi, cộng dồn không phụ thuộc thứ tự.</summary>
+    public static ulong Fnv(string s, ulong h = 14695981039346656037)
+    {
+        foreach (var ch in s) { h ^= ch; h *= 1099511628211; }
+        return h;
     }
 
     /// <summary>Literal T-SQL cho giá trị theo kiểu cột đích.</summary>
@@ -134,6 +162,7 @@ public static class SqlValue
             case double d: return d.ToString("R", Inv);
             case float f: return f.ToString("R", Inv);
             case decimal m: return m.ToString(Inv);
+            case SqlDecimal sd: return sd.ToString();
             case IFormattable fm: return fm.ToString(null, Inv);
             default: return "N'" + v.ToString().Replace("'", "''") + "'";
         }

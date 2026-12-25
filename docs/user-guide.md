@@ -7,7 +7,9 @@
 - [5. Chọn dòng](#5-chọn-dòng)
 - [6. Snapshot và thư mục script](#6-snapshot-và-thư-mục-script)
 - [7. Project](#7-project)
-- [8. Quay lại trạng thái trước](#8-quay-lại-trạng-thái-trước)
+- [8. Quy tắc cột](#8-quy-tắc-cột)
+- [9. Môi trường được bảo vệ](#9-môi-trường-được-bảo-vệ)
+- [10. Lịch sử và hoàn tác](#10-lịch-sử-và-hoàn-tác)
 
 ## 1. Chọn Source và Target
 
@@ -37,6 +39,8 @@ Kết nối hỗ trợ SQL Server Authentication, Windows Authentication, Micros
 
 Cảnh báo được kiểm tra trực tiếp trên dữ liệu của Target: số dòng bị cắt khi thu hẹp kiểu, NULL khi chuyển sang NOT NULL, giá trị trùng khi tạo PK/UNIQUE, dòng vi phạm CHECK, FK mồ côi, cột hoặc bảng có dữ liệu sắp bị xóa.
 
+Ngay trước khi ghi, SqlSync kiểm tra lại Target. Nếu Target đã thay đổi sau lần so sánh, nó dừng lại và hỏi bạn muốn so sánh lại hay vẫn chạy.
+
 Triển khai xong, SqlSync tự so sánh lại để xác nhận kết quả.
 
 ## 3. So sánh và đồng bộ dữ liệu
@@ -47,7 +51,7 @@ Nên đồng bộ cấu trúc trước. Sau đó, ở tab **2. Dữ liệu**, b�
 
 **Khóa so sánh** được chọn theo thứ tự Primary Key, Unique index, rồi đến cột tự chọn trên giao diện. Bảng không có khóa được so sánh toàn dòng và đồng bộ bằng cách xóa rồi chèn lại.
 
-Cột computed và `rowversion`/`timestamp` được bỏ qua vì SQL Server tự sinh giá trị.
+Cột computed, `rowversion`/`timestamp` và cột period của temporal table được bỏ qua vì SQL Server tự sinh giá trị. Với temporal table, chỉ dữ liệu hiện tại được đồng bộ; lịch sử của Source không được chép.
 
 ## 4. Chọn bảng
 
@@ -83,9 +87,52 @@ Khi Target là thư mục script, triển khai nghĩa là cập nhật hoặc x�
 
 Project lưu kết nối, tùy chọn, bộ lọc, danh sách bảng và điều kiện lọc dòng. Mật khẩu chỉ được lưu khi tick **Ghi nhớ mật khẩu**, và được mã hóa bằng ASP.NET Data Protection. Trên Windows, khóa mã hóa được bảo vệ thêm bằng DPAPI theo user.
 
-## 8. Quay lại trạng thái trước
+## 8. Quy tắc cột
 
-Mặc định, mỗi lần đồng bộ sinh ra script rollback trong thư mục `output/`:
+![Quy tắc cột](images/rules-light.png)
+
+Ở tab **2. Dữ liệu**, bấm **▤ Quy tắc cột** và nhập mỗi dòng một quy tắc dạng `cột = hành động`:
+
+```text
+*.UpdatedAt = ignore
+dbo.Customers.Email = email
+Customers.Phone = phone
+*.NationalId = null
+dbo.Employees.Salary = fixed:1000
+```
+
+| Hành động | Tác dụng |
+|---|---|
+| `ignore` | Không so sánh và không UPDATE cột này. Dòng mới vẫn lấy giá trị của Source |
+| `email`, `phone`, `hash` | Thay bằng giá trị giả trước khi so sánh và ghi. Cùng giá trị thật luôn ra cùng giá trị giả |
+| `null` | Xóa giá trị |
+| `fixed:…` | Thay bằng một giá trị cố định. Ô đang NULL vẫn là NULL |
+
+Quy tắc khớp đầu tiên được áp dụng. Nếu một quy tắc không dùng được cho cột, ví dụ cột quá ngắn, bảng đó báo lỗi và **không được đồng bộ**, để dữ liệu chưa che không bị chép sang.
+
+> [!NOTE]
+> Quy tắc chỉ che những cột bạn khai báo. Dữ liệu nhạy cảm cũng có thể nằm trong cột ghi chú, JSON hoặc XML, nên hãy rà lại trước khi chép dữ liệu production ra ngoài.
+
+## 9. Môi trường được bảo vệ
+
+![Môi trường được bảo vệ](images/environments-light.png)
+
+Bấm **🛡 Môi trường** để đánh dấu server và database theo wildcard:
+
+- **Phải gõ tên để xác nhận:** trước khi ghi phải gõ đúng tên môi trường, ví dụ `PRODUCTION`.
+- **Chặn (chỉ xem):** không thao tác nào ghi được vào đây.
+
+SqlSync so khớp cả địa chỉ bạn nhập và tên thật của server, nên đổi cách gõ địa chỉ không vượt qua được. Cấu hình nằm trong `output/environments.json`; đây là lớp chống nhầm lẫn, không thay cho phân quyền trên SQL Server.
+
+## 10. Lịch sử và hoàn tác
+
+![Lịch sử](images/history-light.png)
+
+Tab **Lịch sử** ghi lại mọi lần ghi vào Target: ai chạy, lúc nào, thay đổi gì, kèm file script. Bấm **↶ Hoàn tác** để chạy script rollback của lần đó. Target đang kết nối phải đúng là database đã đồng bộ.
+
+Nên hoàn tác từ lần mới nhất trở về trước. Hoàn tác dữ liệu đưa các dòng về giá trị cũ, kể cả khi chúng đã được sửa sau đó.
+
+File rollback nằm trong thư mục `output/`:
 
 | File | Tác dụng |
 |---|---|

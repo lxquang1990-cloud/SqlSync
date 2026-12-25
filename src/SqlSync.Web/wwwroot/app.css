@@ -196,3 +196,29 @@ fieldset{min-width:0}fieldset select{width:100%;max-width:100%}.optgroups label.
 .rowtools input{width:220px}.rowtools select{padding:3px 6px}
 #rowGrid tr.unsel td{opacity:.45}#rowGrid tr.unsel td.c{opacity:1}
 #rowGrid tbody tr{cursor:pointer}
+/* danh sách database + trạng thái đang tải */
+.conn .inline{position:relative}
+.dblist{position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:30;max-height:260px;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 24px rgba(16,24,40,.18);padding:4px;color:var(--text);font-size:13px;font-weight:400}
+.dblist [role=option]{padding:6px 9px;border-radius:6px;cursor:pointer;overflow-wrap:anywhere}
+.dblist [role=option]:hover,.dblist [role=option].on{background:var(--line2)}
+.dblist .cur{font-weight:600;color:var(--primary)}
+.dblist .none{padding:6px 9px;color:var(--muted)}
+.spin{animation:spin .8s linear infinite;opacity:.7}
+.btn.spin{animation:pulse .8s ease-in-out infinite alternate}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes pulse{to{opacity:.35}}
+@media (prefers-reduced-motion:reduce){.spin,.btn.spin{animation:none}}
+.notices{padding:10px 14px;margin:0 0 12px;border-left:3px solid var(--diff)}
+.notices summary{cursor:pointer;font-weight:600;color:var(--diff)}
+.notices ul{margin:8px 0 0;padding-left:18px;max-height:30vh;overflow:auto;font-size:13px}.notices li{margin:4px 0}
+.vsep{width:1px;align-self:stretch;background:var(--line);margin:0 2px}
+.envtag{font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;background:var(--diff-bg);color:var(--diff);white-space:nowrap}
+.envtag.readonly{background:var(--del-bg);color:var(--del)}
+.rulegrid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:16px;margin-bottom:8px}
+.rulegrid td{white-space:normal;vertical-align:top}.rulegrid td:first-child{white-space:nowrap}
+#hGrid td{vertical-align:top;white-space:normal}#hGrid td:first-child{white-space:nowrap}
+#hGrid details summary{cursor:pointer;color:var(--primary)}#hGrid .items{max-height:180px;overflow:auto;font-family:var(--mono);font-size:12px;margin-top:4px}
+#eGrid input,#eGrid select{width:100%}#eGrid td:nth-child(4){min-width:230px}
+#hSearch{width:min(380px,100%)}
+.conn-h .hint,.conn-h .tag{white-space:nowrap}
+@media (max-width:900px){.rulegrid{grid-template-columns:minmax(0,1fr)}.topbar{flex-wrap:wrap;gap:8px}.projbar{flex-wrap:wrap}}

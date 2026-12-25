@@ -18,7 +18,8 @@ public class DataCompareOptions
     public bool SyncUpdates { get; set; } = true;
     public bool SyncDeletes { get; set; } = true;
     public int BatchSize { get; set; } = 500;
-    public int SampleRows { get; set; } = 100;
+    /// <summary>Số dòng mẫu trả kèm kết quả (mặc định 0: xem dòng qua /api/data/rows).</summary>
+    public int SampleRows { get; set; }
     /// <summary>bulk (mặc định: INSERT bằng SqlBulkCopy khi đồng bộ trực tiếp) | script</summary>
     public string ApplyMode { get; set; } = "bulk";
     public int BulkBatchSize { get; set; } = 5000;
@@ -31,6 +32,8 @@ public class DataCompareOptions
 
     internal static T Get<T>(Dictionary<string, T> d, string key) where T : class =>
         d == null ? null : d.TryGetValue(key, out var v) ? v : d.FirstOrDefault(kv => string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)).Value;
+    /// <summary>Quy tắc theo cột: "*.UpdatedAt = ignore", "dbo.Customers.Email = email". Xem ColumnRule.</summary>
+    public List<string> ColumnRules { get; set; } = new();
     /// <summary>Bộ lọc bảng (dùng chung kiểu với so sánh cấu trúc).</summary>
     public ObjectFilter Filter { get; set; } = new();
 }
@@ -60,6 +63,9 @@ public class TableDataResult
     public string Message { get; set; }
     public string RowFilter { get; set; }
     public bool CanSelectRows { get; set; }
+    /// <summary>Dấu vân tay của toàn bộ thay đổi lúc so sánh: dùng để biết dữ liệu có đổi trước khi đồng bộ.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public ulong Fingerprint { get; set; }
+    internal DiffStore Store;
     public List<string> Columns { get; set; } = new();
     public List<string> KeyColumns { get; set; } = new();
     public long SourceRows { get; set; }
@@ -75,7 +81,7 @@ public class TableDataResult
     public bool HasChanges => OnlyInSource + OnlyInTarget + Different > 0;
 }
 
-public class DataCompareResult
+public class DataCompareResult : IDisposable
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public ConnInfo Source { get; set; }
@@ -84,6 +90,8 @@ public class DataCompareResult
     public List<TableDataResult> Tables { get; set; } = new();
     internal DbModel SourceModel;
     internal DbModel TargetModel;
+    /// <summary>Xóa file tạm của các bảng.</summary>
+    public void Dispose() { lock (Tables) foreach (var t in Tables) t.Store?.Dispose(); }
 }
 
 internal interface IRowSink
@@ -122,6 +130,29 @@ internal class TableSpec
     }
 
     public string Where;
+    /// <summary>Khóa do người dùng chọn: không chắc là duy nhất.</summary>
+    public bool CustomKey;
+    /// <summary>Cột được bỏ qua khi so sánh và khi UPDATE (vẫn có trong INSERT).</summary>
+    public bool[] Ignored;
+    Func<object, object>[] _mask;
+    bool[] _bigS, _bigT;
+    /// <summary>Các cột tham gia so sánh.</summary>
+    public int[] CmpIdx => _cmp ??= Enumerable.Range(0, Cols.Count).Where(i => Ignored == null || !Ignored[i]).ToArray();
+    int[] _cmp;
+    static bool Big(ColumnDef c) => c.TypeName is "decimal" or "numeric" && c.Precision > 28;   // System.Decimal chỉ chứa được 28 chữ số
+
+    public object[] Read(SqlDataReader r, bool source)
+    {
+        var big = source ? _bigS ??= Cols.Select(Big).ToArray() : _bigT ??= TCols.Select(Big).ToArray();
+        var v = new object[Cols.Count];
+        for (int i = 0; i < v.Length; i++)
+        {
+            v[i] = r.IsDBNull(i) ? null : big[i] ? r.GetSqlDecimal(i) : r.GetValue(i);
+            if (source && _mask?[i] != null) v[i] = _mask[i](v[i]);
+        }
+        return v;
+    }
+
     public string RowId(object[] row) => SqlValue.KeyString(row, KeyIdx);
 
     public static TableSpec Build(TableDef s, TableDef t, DataCompareOptions o)
@@ -130,18 +161,37 @@ internal class TableSpec
         foreach (var sc in s.Columns.OrderBy(c => c.Ordinal))
         {
             var tc = t.Col(sc.Name);
-            if (sc.IsComputed || sc.IsRowVersion) continue;
+            if (sc.IsComputed || sc.IsRowVersion || sc.GeneratedAlways > 0) continue;
             if (tc == null) { sp.Warnings.Add($"Cột {sc.Name} chỉ có ở Source – bỏ qua (hãy đồng bộ cấu trúc trước)"); continue; }
-            if (tc.IsComputed || tc.IsRowVersion) continue;
+            if (tc.IsComputed || tc.IsRowVersion || tc.GeneratedAlways > 0) continue;
+            if (sc.IsEncrypted || tc.IsEncrypted) { sp.Warnings.Add($"Cột {sc.Name} dùng Always Encrypted – bỏ qua"); continue; }
+            if (sc.MaskBlocked || tc.MaskBlocked)
+            {   // đọc ra giá trị giả: so sánh sai, và chép sang sẽ ghi đè dữ liệu thật
+                sp.Error = $"Cột {sc.Name} bị data masking và tài khoản {(sc.MaskBlocked ? "Source" : "Target")} không có quyền UNMASK – chỉ đọc được giá trị đã che. Cấp quyền UNMASK hoặc dùng tài khoản khác.";
+                return sp;
+            }
             if (Ddl.TypeOf(sc) != Ddl.TypeOf(tc)) sp.Warnings.Add($"Cột {sc.Name} khác kiểu: {Ddl.TypeOf(sc)} ↔ {Ddl.TypeOf(tc)}");
             if (sc.TypeName is "text" or "ntext" or "image") { }
             sp.Cols.Add(sc); sp.TCols.Add(tc);
         }
-        foreach (var tc in t.Columns.Where(c => s.Col(c.Name) == null && !c.IsComputed && !c.IsRowVersion))
+        if (s.HasRowSecurity || t.HasRowSecurity) sp.Warnings.Add($"Bảng ở {(s.HasRowSecurity ? t.HasRowSecurity ? "cả hai bên" : "Source" : "Target")} có row-level security: tài khoản có thể chỉ thấy một phần dòng, DELETE / INSERT có thể sai.");
+        if (t.IsTemporal) sp.Warnings.Add("Bảng temporal: chỉ đồng bộ dữ liệu hiện tại. Lịch sử của Source không được chép; Target tự ghi lịch sử cho lần đồng bộ này.");
+        foreach (var tc in t.Columns.Where(c => s.Col(c.Name) == null && !c.IsComputed && !c.IsRowVersion && c.GeneratedAlways == 0))
             sp.Warnings.Add($"Cột {tc.Name} chỉ có ở Target – bỏ qua");
 
+        var rules = ColumnRule.ParseAll(o.ColumnRules);
+        for (int i = 0; i < sp.Cols.Count && rules.Count > 0; i++)
+        {
+            var rule = rules.FirstOrDefault(r => r.Match(s, sp.Cols[i].Name));
+            if (rule == null) continue;
+            if (rule.Action == "ignore") { (sp.Ignored ??= new bool[sp.Cols.Count])[i] = true; sp.Warnings.Add($"Cột {sp.Cols[i].Name}: bỏ qua theo quy tắc cột"); continue; }
+            (sp._mask ??= new Func<object, object>[sp.Cols.Count])[i] = rule.Build(sp.Cols[i], sp.TCols[i], out var err);
+            if (err != null) { sp.Error = $"Quy tắc cột {sp.Cols[i].Name} = {rule.Action}: {err}"; return sp; }   // không được âm thầm chép dữ liệu chưa che
+            sp.Warnings.Add($"Cột {sp.Cols[i].Name}: giá trị của Source được che ({rule.Action})");
+        }
+
         List<string> key = null;
-        if (o.CustomKeys != null && o.CustomKeys.TryGetValue(s.Key, out var ck) && ck?.Count > 0) key = ck;
+        if (o.CustomKeys != null && o.CustomKeys.TryGetValue(s.Key, out var ck) && ck?.Count > 0) { key = ck; sp.CustomKey = true; }
         else if (s.PrimaryKey != null) key = s.PrimaryKey.KeyColumns.Select(k => k.Name).ToList();
         else
         {
@@ -153,7 +203,7 @@ internal class TableSpec
         {
             if (sp.Cols.Count == 0) { sp.Error = "Không có cột nào để so sánh"; return sp; }
             sp.FullRow = true;
-            sp.KeyIdx = Enumerable.Range(0, sp.Cols.Count).ToArray();
+            sp.KeyIdx = sp.CmpIdx;
             sp.Warnings.Add("Không có PK/Unique: so sánh toàn dòng; nếu khác sẽ đồng bộ bằng cách XÓA & CHÈN LẠI toàn bộ bảng (có thể chọn cột khóa để so sánh chi tiết).");
             return sp;
         }
@@ -163,6 +213,7 @@ internal class TableSpec
             int i = sp.Cols.FindIndex(c => string.Equals(c.Name, k, StringComparison.OrdinalIgnoreCase));
             if (i < 0) { sp.Error = $"Cột khóa {k} không có ở cả 2 bên"; return sp; }
             if (sp.Cols[i].IsLob || sp.Cols[i].TypeName is "text" or "ntext" or "image" or "xml") { sp.Error = $"Cột khóa {k} có kiểu LOB – không dùng làm khóa được"; return sp; }
+            if (sp.Ignored?[i] == true || sp._mask?[i] != null) { sp.Error = $"Cột khóa {k} không thể áp dụng quy tắc cột"; return sp; }
             idx.Add(i);
         }
         sp.KeyIdx = idx.ToArray();
@@ -208,15 +259,17 @@ public static class DataComparer
         r.RowFilter = sp.Where; r.CanSelectRows = sp.Error == null && !sp.FullRow;
         r.Warnings.AddRange(sp.Warnings);
         if (sp.Error != null) { r.Status = "NoKey"; r.Message = sp.Error; r.SourceRows = s.RowCount; r.TargetRows = t.RowCount; return r; }
-        var sink = new StatsSink(r, o.SampleRows, sp);
+        r.Store = new DiffStore();
+        var sink = new TeeSink(new List<IRowSink> { new StatsSink(r, o.SampleRows, sp), r.Store });
         try
         {
             r.HashMode = await RunAsync(src, tgt, sp, sink, ct);
+            r.Store.Complete();
             r.Status = r.HasChanges ? "Different" : "Identical";
             if (r.HashMode && !sp.FullRow) r.Warnings.Add("Thứ tự khóa giữa 2 server không khớp (collation) – đã dùng chế độ so sánh hash (tốn RAM hơn).");
         }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception ex) { r.Status = "Error"; r.Message = ex.Message; job.Log($"  Lỗi {key}: {ex.Message}"); }
+        catch (OperationCanceledException) { r.Store.Dispose(); throw; }
+        catch (Exception ex) { r.Store.Dispose(); r.Store = null; r.Status = "Error"; r.Message = ex.Message; job.Log($"  Lỗi {key}: {ex.Message}"); }
         r.Seconds = Math.Round(sw.Elapsed.TotalSeconds, 2);
         job.Log($"  {key}: S={r.SourceRows:N0} T={r.TargetRows:N0} | khác={r.Different:N0} +{r.OnlyInSource:N0} -{r.OnlyInTarget:N0} ({r.Seconds}s)");
         return r;
@@ -235,26 +288,27 @@ public static class DataComparer
         }
     }
 
-    static object[] ReadRow(SqlDataReader r, int n)
-    {
-        var v = new object[n];
-        r.GetValues(v);
-        for (int i = 0; i < n; i++) if (v[i] is DBNull) v[i] = null;
-        return v;
-    }
-
     static int CompareKeys(object[] a, object[] b, int[] keyIdx)
     {
         foreach (var i in keyIdx) { int c = SqlValue.CompareKey(a[i], b[i]); if (c != 0) return c; }
         return 0;
     }
 
-    static int[] DiffCols(object[] a, object[] b, int[] keyIdx)
+    static int[] DiffCols(object[] a, object[] b, TableSpec sp)
     {
         List<int> d = null;
-        for (int i = 0; i < a.Length; i++)
+        foreach (var i in sp.CmpIdx)
             if (!SqlValue.ValueEquals(a[i], b[i])) (d ??= new()).Add(i);
         return d?.ToArray();
+    }
+
+    /// <summary>Hai dòng cùng khóa. Khóa chỉ khác khoảng trắng cuối: SQL coi là bằng nhau nên phải xóa rồi chèn lại mới đổi được.</summary>
+    static void Pair(object[] s, object[] t, TableSpec sp, IRowSink sink)
+    {
+        foreach (var i in sp.KeyIdx)
+            if (s[i] is string a && t[i] is string b && a != b) { sink.Delete(t); sink.Insert(s); return; }
+        var d = DiffCols(s, t, sp);
+        if (d == null) sink.Same(); else sink.Update(s, t, d);
     }
 
     static async Task<(SqlConnection, SqlDataReader)> OpenReader(ConnInfo ci, string sql, CancellationToken ct)
@@ -272,9 +326,9 @@ public static class DataComparer
         var (ctn, rt) = await OpenReader(tgt, sp.Query(false, true), ct);
         try
         {
-            int n = sp.Cols.Count; var k = sp.KeyIdx;
-            object[] s = await rs.ReadAsync(ct) ? ReadRow(rs, n) : null;
-            object[] t = await rt.ReadAsync(ct) ? ReadRow(rt, n) : null;
+            var k = sp.KeyIdx;
+            object[] s = await rs.ReadAsync(ct) ? sp.Read(rs, true) : null;
+            object[] t = await rt.ReadAsync(ct) ? sp.Read(rt, false) : null;
             object[] ps = null, pt = null;
             while (s != null || t != null)
             {
@@ -282,14 +336,14 @@ public static class DataComparer
                 if (c <= 0)
                 {
                     if (c < 0) sink.Insert(s);
-                    else { var d = DiffCols(s, t, k); if (d == null) sink.Same(); else sink.Update(s, t, d); }
-                    ps = s; s = await rs.ReadAsync(ct) ? ReadRow(rs, n) : null;
+                    else Pair(s, t, sp, sink);
+                    ps = s; s = await rs.ReadAsync(ct) ? sp.Read(rs, true) : null;
                     if (s != null && CompareKeys(ps, s, k) >= 0) throw new OrderViolationException("source");
                 }
                 if (c >= 0)
                 {
                     if (c > 0) sink.Delete(t);
-                    pt = t; t = await rt.ReadAsync(ct) ? ReadRow(rt, n) : null;
+                    pt = t; t = await rt.ReadAsync(ct) ? sp.Read(rt, false) : null;
                     if (t != null && CompareKeys(pt, t, k) >= 0) throw new OrderViolationException("target");
                 }
             }
@@ -304,13 +358,13 @@ public static class DataComparer
 
     static async Task FullRowAsync(ConnInfo src, ConnInfo tgt, TableSpec sp, IRowSink sink, CancellationToken ct)
     {
-        int n = sp.Cols.Count; var k = sp.KeyIdx;
+        var k = sp.KeyIdx;
         var target = new Dictionary<string, List<object[]>>();
         var (ctn, rt) = await OpenReader(tgt, sp.Query(false, false), ct);
         await using (ctn) await using (rt)
             while (await rt.ReadAsync(ct))
             {
-                var row = ReadRow(rt, n); var key = SqlValue.KeyString(row, k);
+                var row = sp.Read(rt, false); var key = SqlValue.ExactString(row, k);
                 if (!target.TryGetValue(key, out var l)) target[key] = l = new List<object[]>();
                 l.Add(row);
             }
@@ -318,27 +372,35 @@ public static class DataComparer
         await using (cs) await using (rs)
             while (await rs.ReadAsync(ct))
             {
-                var s = ReadRow(rs, n); var key = SqlValue.KeyString(s, k);
+                var s = sp.Read(rs, true); var key = SqlValue.ExactString(s, k);
                 if (target.TryGetValue(key, out var l) && l.Count > 0) { l.RemoveAt(l.Count - 1); sink.Same(); }
                 else sink.Insert(s);
             }
         foreach (var l in target.Values) foreach (var t in l) sink.Delete(t);
     }
 
+    static Exception DupKey(string side) => new($"Khóa so sánh không duy nhất ở {side}: có nhiều dòng trùng khóa. Hãy chọn cột khóa khác.");
+
     static async Task HashAsync(ConnInfo src, ConnInfo tgt, TableSpec sp, IRowSink sink, CancellationToken ct)
     {
-        int n = sp.Cols.Count; var k = sp.KeyIdx;
+        var k = sp.KeyIdx;
         var target = new Dictionary<string, object[]>();
         var (ctn, rt) = await OpenReader(tgt, sp.Query(false, false), ct);
         await using (ctn) await using (rt)
-            while (await rt.ReadAsync(ct)) { var row = ReadRow(rt, n); target[SqlValue.KeyString(row, k)] = row; }
+            while (await rt.ReadAsync(ct)) 
+            {
+                var row = sp.Read(rt, false);
+                if (!target.TryAdd(SqlValue.KeyString(row, k), row)) throw DupKey("Target");
+            }
+        var seen = new HashSet<string>();
         var (cs, rs) = await OpenReader(src, sp.Query(true, false), ct);
         await using (cs) await using (rs)
             while (await rs.ReadAsync(ct))
             {
-                var s = ReadRow(rs, n);
+                var s = sp.Read(rs, true);
                 var key = SqlValue.KeyString(s, k);
-                if (target.Remove(key, out var t)) { var d = DiffCols(s, t, k); if (d == null) sink.Same(); else sink.Update(s, t, d); }
+                if (!seen.Add(key)) throw DupKey("Source");
+                if (target.Remove(key, out var t)) Pair(s, t, sp, sink);
                 else sink.Insert(s);
             }
         foreach (var t in target.Values) sink.Delete(t);
@@ -355,6 +417,7 @@ public static class DataComparer
         public string UpdFile, DelFile; // set-based UPDATE / DELETE qua bảng tạm
         public long UpdRows, DelRows;
         public decimal? Reseed;
+        public bool Partial;
         public long Ins, Upd, Del;
         public bool ReplaceAll;
     }
@@ -369,10 +432,12 @@ public static class DataComparer
     }
 
     /// <summary>Đồng bộ trực tiếp: DELETE/UPDATE bằng script, INSERT bằng SqlBulkCopy (nếu ApplyMode = bulk), trong 1 transaction.</summary>
-    public static async Task<long> ApplyAsync(DataCompareResult cmp, List<string> tables, string logPath, string rollbackPath, bool useTx, Job job, CancellationToken ct)
-        => await RunEngineAsync(cmp, tables, logPath, rollbackPath, apply: true, useTx, job, ct);
+    public record Counts(long Ins, long Upd, long Del) { public long Total => Ins + Upd + Del; }
 
-    static async Task<long> RunEngineAsync(DataCompareResult cmp, List<string> tables, string path, string rollbackPath, bool apply, bool useTx, Job job, CancellationToken ct)
+    public static async Task<Counts> ApplyAsync(DataCompareResult cmp, List<string> tables, string logPath, string rollbackPath, bool useTx, Job job, CancellationToken ct, bool force = false)
+        => await RunEngineAsync(cmp, tables, logPath, rollbackPath, apply: true, useTx, job, ct, force);
+
+    static async Task<Counts> RunEngineAsync(DataCompareResult cmp, List<string> tables, string path, string rollbackPath, bool apply, bool useTx, Job job, CancellationToken ct, bool force = false)
     {
         var o = cmp.Options;
         bool bulk = apply && !string.Equals(o.ApplyMode, "script", StringComparison.OrdinalIgnoreCase);
@@ -395,7 +460,7 @@ public static class DataComparer
             string.Concat(fks.Select(f => $"ALTER TABLE {Ddl.Q(f.Schema)}.{Ddl.Q(f.Table)} NOCHECK CONSTRAINT {Ddl.Q(f.Name)};\n")) +
             string.Concat(trgs.Select(t => $"DISABLE TRIGGER {t.FullName} ON {tgt.Tables[t.ParentKey].FullName};\n")) + "GO";
         string Enable() => fks.Count + trgs.Count == 0 ? "" : "\n-- Bật lại FOREIGN KEY (kiểm tra dữ liệu) / TRIGGER\n" +
-            string.Concat(fks.Select(f => $"ALTER TABLE {Ddl.Q(f.Schema)}.{Ddl.Q(f.Table)} WITH CHECK CHECK CONSTRAINT {Ddl.Q(f.Name)};\n")) +
+            string.Concat(fks.Select(f => $"ALTER TABLE {Ddl.Q(f.Schema)}.{Ddl.Q(f.Table)} WITH {(f.IsNotTrusted ? "NOCHECK" : "CHECK")} CHECK CONSTRAINT {Ddl.Q(f.Name)};\n")) +
             string.Concat(trgs.Select(t => $"ENABLE TRIGGER {t.FullName} ON {tgt.Tables[t.ParentKey].FullName};\n")) + "GO";
 
         async Task<Dictionary<string, decimal?>> IdentAsync(ConnInfo ci)
@@ -423,6 +488,7 @@ public static class DataComparer
                 await rw.WriteLineAsync(Header("ROLLBACK DATA SCRIPT")); await rw.WriteLineAsync(Disable());
             }
             var units = new List<TableUnit>();
+            var drift = new List<object>();
             var oMain = Clone(o); if (bulk) { oMain.SyncInserts = false; oMain.SyncUpdates = false; oMain.SyncDeletes = false; }
             var oRb = Clone(o); oRb.SyncInserts = o.SyncDeletes; oRb.SyncDeletes = o.SyncInserts;
             int n = 0;
@@ -435,6 +501,7 @@ public static class DataComparer
                 var u = new TableUnit { Spec = sp, ChunkFile = Path.Combine(tmpDir, $"{n}.sql") };
                 if (sp.Error != null) { File.WriteAllText(u.ChunkFile, $"\n-- BỎ QUA {key}: {sp.Error}\n"); units.Add(u); continue; }
                 bool useBulk = bulk && Bulkable(sp);
+                var now = new TableDataResult(); var stats = new StatsSink(now, 0, sp);
                 using var main = new ScriptSink(sp, useBulk ? oMain : o, tmpDir);
                 using var rb = rw != null ? new ScriptSink(sp, oRb, tmpDir) : null;
                 RowFile bf = useBulk ? new RowFile(u.BulkFile = Path.Combine(tmpDir, $"{n}.rows")) : null;
@@ -444,20 +511,19 @@ public static class DataComparer
                 {
                     if (sp.FullRow)
                     {
-                        var probe = new TableDataResult();
-                        await RunAsync(cmp.Source, cmp.Target, sp, new StatsSink(probe, 0), ct);
-                        if (probe.HasChanges)
+                        await RunAsync(cmp.Source, cmp.Target, sp, stats, ct);
+                        if (now.HasChanges)
                         {
                             main.ReplaceAll = true; u.ReplaceAll = true;
                             var (cs, rs) = await OpenReader(cmp.Source, sp.Query(true, false), ct);
                             await using (cs) await using (rs)
-                                while (await rs.ReadAsync(ct)) { var row = ReadRow(rs, sp.Cols.Count); if (bf != null && o.SyncInserts) bf.Write(row); else main.Insert(row); }
+                                while (await rs.ReadAsync(ct)) { var row = sp.Read(rs, true); if (bf != null && o.SyncInserts) bf.Write(row); else main.Insert(row); }
                             if (rb != null)
                             {
                                 rb.ReplaceAll = true;
                                 var (ct2, rt) = await OpenReader(cmp.Target, sp.Query(false, false), ct);
                                 await using (ct2) await using (rt)
-                                    while (await rt.ReadAsync(ct)) rb.Insert(ReadRow(rt, sp.Cols.Count));
+                                    while (await rt.ReadAsync(ct)) rb.Insert(sp.Read(rt, false));
                             }
                         }
                     }
@@ -469,11 +535,20 @@ public static class DataComparer
                         IRowSink tee = new TeeSink(sinks);
                         var rsel = DataCompareOptions.Get(o.RowSelections, key);
                         if (rsel != null && rsel.Count > 0) tee = new SelectionSink(sp, rsel, tee);
+                        tee = new TeeSink(new List<IRowSink> { stats, tee });
                         await RunAsync(cmp.Source, cmp.Target, sp, tee, ct);
                     }
                 }
                 finally { bf?.Dispose(); uf?.Dispose(); df?.Dispose(); }
+                var before = cmp.Tables.FirstOrDefault(r => string.Equals(r.Key, key, StringComparison.OrdinalIgnoreCase));
+                if (before != null && before.Status is "Different" or "Identical" && before.Fingerprint != now.Fingerprint)
+                {
+                    string C(TableDataResult r) => $"~{r.Different:N0} +{r.OnlyInSource:N0} -{r.OnlyInTarget:N0}";
+                    drift.Add(new { table = key, before = C(before), now = C(now) + (C(before) == C(now) ? " (nội dung dòng đã đổi)" : "") });
+                    job.Log($"  ⚠ {key}: dữ liệu đã thay đổi sau lần so sánh ({C(before)} → {C(now)})");
+                }
                 identSrc.TryGetValue(key, out var rv);
+                bool partial = !o.SyncInserts || !o.SyncDeletes || !string.IsNullOrWhiteSpace(sp.Where) || DataCompareOptions.Get(o.RowSelections, key)?.Count > 0;
                 bool hasIdent = o.ReseedIdentity && sp.T.Columns.Any(c => c.IsIdentity);
                 u.Reseed = hasIdent ? rv : null;
                 u.BulkRows = bf?.Count ?? 0; u.UpdRows = uf?.Count ?? 0; u.DelRows = df?.Count ?? 0;
@@ -482,21 +557,27 @@ public static class DataComparer
                 {
                     // reseed chạy sau bulk insert -> không đưa vào chunk khi dùng bulk
                     bool setBased = u.BulkRows + u.UpdRows + u.DelRows > 0;
-                    var changed = await main.FlushToAsync(cw, setBased ? null : u.Reseed, ct);
+                    var changed = await main.FlushToAsync(cw, setBased || u.Reseed == null ? null : ReseedSql(sp, u.Reseed.Value, partial), ct);
                     if (setBased)
                         await cw.WriteLineAsync($"-- {sp.FullName}: set-based DELETE {u.DelRows:N0} · UPDATE {u.UpdRows:N0} · BULK INSERT {u.BulkRows:N0} dòng (SqlBulkCopy){(u.Reseed != null ? $", sau đó RESEED {u.Reseed}" : "")}");
                     if (changed == 0 && !setBased) u.Reseed = null;
+                    u.Partial = partial;
                 }
                 if (rb != null)
                 {
                     identTgt.TryGetValue(key, out var tv);
-                    await rb.FlushToAsync(rw, hasIdent && (u.Ins + u.Upd + u.Del > 0 || u.ReplaceAll) ? tv : null, ct);
+                    await rb.FlushToAsync(rw, hasIdent && (u.Ins + u.Upd + u.Del > 0 || u.ReplaceAll) && tv != null ? ReseedSql(sp, tv.Value, false) : null, ct);
                 }
                 job.Log($"  {key}: +{u.Ins:N0} ~{u.Upd:N0} -{u.Del:N0}{(u.BulkRows > 0 ? " (bulk)" : "")}");
                 units.Add(u);
             }
             if (rw != null) { await rw.WriteLineAsync(Enable()); await rw.WriteLineAsync("\n-- Hoàn tất rollback"); await rw.FlushAsync(); rw.Dispose(); rw = null; }
 
+            if (apply && drift.Count > 0 && !force)
+            {
+                try { if (rollbackPath != null) File.Delete(rollbackPath); } catch { }
+                throw new JobException("drift", $"Dữ liệu của {drift.Count} bảng đã thay đổi sau lần so sánh. Chưa ghi gì vào Target. Hãy so sánh lại để xem thay đổi mới.", drift);
+            }
             // ---------------- File script / nhật ký đầy đủ
             await using (var w = new StreamWriter(path, false, new UTF8Encoding(true)) { NewLine = "\n" })
             {
@@ -506,7 +587,8 @@ public static class DataComparer
                 await w.WriteLineAsync(Enable());
                 await w.WriteLineAsync($"\n-- Hoàn tất: INSERT {units.Sum(u => u.Ins):N0}, UPDATE {units.Sum(u => u.Upd):N0}, DELETE {units.Sum(u => u.Del):N0}");
             }
-            if (!apply) { job.Progress = 1; return units.Sum(u => u.Ins + u.Upd + u.Del); }
+            var counts = new Counts(units.Sum(u => u.Ins), units.Sum(u => u.Upd), units.Sum(u => u.Del));
+            if (!apply) { job.Progress = 1; return counts; }
 
             // ---------------- Pha 2: áp dụng trên Target (1 kết nối, 1 transaction)
             await using var cn = new SqlConnection(cmp.Target.Build());
@@ -518,6 +600,9 @@ public static class DataComparer
             {
                 async Task Exec(string sql) { using var rd = new StringReader(sql); await ScriptExecutor.ExecuteBatchesAsync(cn, tx, rd, job, ct); }
                 await Exec("SET NOCOUNT ON; SET XACT_ABORT ON; SET ANSI_NULLS ON; SET QUOTED_IDENTIFIER ON; SET ANSI_WARNINGS ON; SET ARITHABORT ON;");
+                if (tx != null)   // giữ khóa bảng đến khi commit: không ai chen thay đổi vào giữa lúc ghi
+                    foreach (var u in units.Where(u => u.Spec.Error == null && (u.Ins + u.Upd + u.Del > 0 || u.ReplaceAll)))
+                        await Exec($"DECLARE @x int; SELECT TOP (1) @x = 1 FROM {u.Spec.FullName} WITH (TABLOCKX, HOLDLOCK);");
                 await Exec(Disable());
                 int k = 0;
                 foreach (var u in units)
@@ -527,21 +612,21 @@ public static class DataComparer
                     var swu = Stopwatch.StartNew();
                     using (var rd = new StreamReader(u.ChunkFile)) await ScriptExecutor.ExecuteBatchesAsync(cn, tx, rd, job, ct);
                     var tScript = swu.Elapsed.TotalSeconds;
-                    if (u.DelRows > 0) await SetBasedAsync(cn, tx, u.Spec, u.DelFile, delete: true, o, ct);
-                    if (u.UpdRows > 0) await SetBasedAsync(cn, tx, u.Spec, u.UpdFile, delete: false, o, ct);
+                    if (u.DelRows > 0) await SetBasedAsync(cn, tx, u.Spec, u.DelFile, delete: true, u.DelRows, o, ct);
+                    if (u.UpdRows > 0) await SetBasedAsync(cn, tx, u.Spec, u.UpdFile, delete: false, u.UpdRows, o, ct);
                     if (u.BulkRows > 0) await BulkInsertAsync(cn, tx, u.Spec, u.BulkFile, o, ct);
                     if (u.BulkRows + u.UpdRows + u.DelRows > 0)
                     {
                         job.Log($"  {u.Spec.FullName}: -{u.DelRows:N0} ~{u.UpdRows:N0} +{u.BulkRows:N0} (set-based/bulk) {swu.Elapsed.TotalSeconds:0.0}s");
                         if (u.Reseed != null)
-                            await Exec($"DBCC CHECKIDENT (N'{u.Spec.FullName.Replace("'", "''")}', RESEED, {u.Reseed.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)}) WITH NO_INFOMSGS;");
+                            await Exec(ReseedSql(u.Spec, u.Reseed.Value, u.Partial));
                     }
                 }
                 await Exec(Enable());
                 if (tx != null) await tx.CommitAsync(ct);
                 job.Log($"Hoàn tất: INSERT {units.Sum(u => u.Ins):N0} (bulk {units.Sum(u => u.BulkRows):N0}), UPDATE {units.Sum(u => u.Upd):N0}, DELETE {units.Sum(u => u.Del):N0}{(tx != null ? " – đã COMMIT" : "")}");
                 job.Progress = 1;
-                return units.Sum(u => u.Ins + u.Upd + u.Del);
+                return counts;
             }
             catch (Exception ex)
             {
@@ -558,6 +643,21 @@ public static class DataComparer
             rw?.Dispose();
             try { Directory.Delete(tmpDir, true); } catch { }
         }
+    }
+
+    /// <summary>
+    /// Đặt lại IDENTITY theo Source nhưng không bao giờ thấp hơn giá trị lớn nhất đang có trong bảng (tránh trùng khóa ở lần INSERT sau).
+    /// Đồng bộ một phần: cũng không hạ xuống dưới giá trị hiện tại của Target.
+    /// </summary>
+    static string ReseedSql(TableSpec sp, decimal value, bool partial)
+    {
+        var id = sp.T.Columns.First(c => c.IsIdentity);
+        bool desc = id.Increment < 0;
+        var name = sp.FullName.Replace("'", "''");
+        string cmpOp = desc ? "<" : ">";
+        var v = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var cur = partial ? $" SET @cur = IDENT_CURRENT(N'{name}'); IF @cur {cmpOp} @id SET @id = @cur;" : "";
+        return $"DECLARE @id decimal(38,0) = {v}, @cur decimal(38,0) = (SELECT {(desc ? "MIN" : "MAX")}({Ddl.Q(id.Name)}) FROM {sp.FullName}); IF @cur {cmpOp} @id SET @id = @cur;{cur} DBCC CHECKIDENT (N'{name}', RESEED, @id) WITH NO_INFOMSGS;";
     }
 
     static DataCompareOptions Clone(DataCompareOptions o) =>
@@ -628,8 +728,17 @@ public static class DataComparer
         var src = cmp.SourceModel.Tables[table]; var tgt = cmp.TargetModel.Tables[table];
         var sp = TableSpec.Build(src, tgt, cmp.Options);
         if (sp.Error != null) throw new Exception(sp.Error);
-        var sink = new PageSink(sp, kind, q, Math.Max(0, offset), Math.Clamp(limit, 1, 1000));
-        await RunAsync(cmp.Source, cmp.Target, sp, sink, ct);
+        offset = Math.Max(0, offset); limit = Math.Clamp(limit, 1, 1000);
+        if (kind is not ("insert" or "update" or "delete")) throw new Exception("kind phải là insert, update hoặc delete");
+        var store = cmp.Tables.FirstOrDefault(t => string.Equals(t.Key, table, StringComparison.OrdinalIgnoreCase))?.Store;
+        if (store is { Overflow: false } && string.IsNullOrWhiteSpace(q))
+        {
+            var page = new PageSink(sp, kind, null, 0, limit);
+            store.Replay(kind, page, offset, limit);
+            return new { total = (long)store.Count(kind), rows = page.Rows, offset, limit };
+        }
+        var sink = new PageSink(sp, kind, q, offset, limit);
+        if (store is { Overflow: false }) store.Replay(kind, sink); else await RunAsync(cmp.Source, cmp.Target, sp, sink, ct);
         return new { total = sink.Total, rows = sink.Rows, offset, limit };
     }
 
@@ -678,7 +787,7 @@ public static class DataComparer
     }
 
     /// <summary>DELETE / UPDATE hàng loạt: bulk copy vào bảng tạm rồi 1 câu lệnh JOIN (tránh compile hàng chục nghìn câu lệnh lẻ).</summary>
-    static async Task SetBasedAsync(SqlConnection cn, SqlTransaction tx, TableSpec sp, string file, bool delete, DataCompareOptions o, CancellationToken ct)
+    static async Task SetBasedAsync(SqlConnection cn, SqlTransaction tx, TableSpec sp, string file, bool delete, long rows, DataCompareOptions o, CancellationToken ct)
     {
         var cols = delete ? sp.KeyIdx.Select(i => sp.TCols[i]).ToList() : sp.TCols;
         var tmp = delete ? "#sqlsync_del" : "#sqlsync_upd";
@@ -695,14 +804,26 @@ public static class DataComparer
             }
             if (dt.Rows.Count > 0) await bc.WriteToServerAsync(dt, ct);
         }
-        var on = string.Join(" AND ", sp.KeyIdx.Select(i => $"t.{Ddl.Q(sp.TCols[i].Name)} = x.{Ddl.Q(sp.TCols[i].Name)}"));
+        var on = string.Join(" AND ", sp.KeyIdx.Select(i =>
+        {
+            var c = Ddl.Q(sp.TCols[i].Name);
+            return sp.TCols[i].Nullable ? $"(t.{c} = x.{c} OR (t.{c} IS NULL AND x.{c} IS NULL))" : $"t.{c} = x.{c}";
+        }));
+        async Task Expect(string q)
+        {
+            await using var cmd = new SqlCommand(q + $" SELECT @@ROWCOUNT; DROP TABLE {tmp};", cn, tx) { CommandTimeout = 0 };
+            var n = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
+            if (n != rows && o.DisableForeignKeys && o.DisableTriggers && !sp.CustomKey)
+                throw new JobException("drift", $"{sp.FullName}: dự kiến {(delete ? "DELETE" : "UPDATE")} {rows:N0} dòng nhưng chỉ khớp {n:N0}. Dữ liệu Target vừa bị thay đổi trong lúc đồng bộ.");
+        }
         if (!delete) await Exec($"CREATE UNIQUE CLUSTERED INDEX cx ON {tmp} ({string.Join(", ", sp.KeyIdx.Select(i => Ddl.Q(sp.TCols[i].Name)))});");
         if (delete)
-            await Exec($"DELETE t FROM {sp.FullName} t JOIN {tmp} x ON {on}; DROP TABLE {tmp};");
+            await Expect($"DELETE t FROM {sp.FullName} t JOIN {tmp} x ON {on};");
         else
         {
-            var set = sp.TCols.Where((c, i) => !sp.KeyIdx.Contains(i) && !c.IsIdentity).Select(c => $"{Ddl.Q(c.Name)} = x.{Ddl.Q(c.Name)}").ToList();
-            await Exec(set.Count == 0 ? $"DROP TABLE {tmp};" : $"UPDATE t SET {string.Join(", ", set)} FROM {sp.FullName} t JOIN {tmp} x ON {on}; DROP TABLE {tmp};");
+            var set = sp.TCols.Where((c, i) => !sp.KeyIdx.Contains(i) && !c.IsIdentity && sp.Ignored?[i] != true).Select(c => $"{Ddl.Q(c.Name)} = x.{Ddl.Q(c.Name)}").ToList();
+            if (set.Count == 0) await Exec($"DROP TABLE {tmp};");
+            else await Expect($"UPDATE t SET {string.Join(", ", set)} FROM {sp.FullName} t JOIN {tmp} x ON {on};");
         }
     }
 
@@ -728,12 +849,13 @@ public static class DataComparer
         readonly TableDataResult r; readonly int max; int ni, nu, nd; readonly TableSpec sp;
         public StatsSink(TableDataResult r, int max, TableSpec sp = null) { this.r = r; this.max = max; this.sp = sp; }
         string Id(object[] row) => sp?.KeyIdx == null ? null : sp.RowId(row);
-        public void Reset() { r.SourceRows = r.TargetRows = r.Identical = r.Different = r.OnlyInSource = r.OnlyInTarget = 0; r.Samples.Clear(); ni = nu = nd = 0; }
+        void F(string k, object[] a, object[] b) => r.Fingerprint += SqlValue.Fnv(k + (a == null ? "" : SqlValue.ExactString(a, sp?.CmpIdx)) + "\u0002" + (b == null ? "" : SqlValue.ExactString(b, sp?.CmpIdx)));
+        public void Reset() { r.Fingerprint = 0; r.SourceRows = r.TargetRows = r.Identical = r.Different = r.OnlyInSource = r.OnlyInTarget = 0; r.Samples.Clear(); ni = nu = nd = 0; }
         static string[] D(object[] row) => row?.Select(SqlValue.Display).ToArray();
         public void Same() { r.Identical++; r.SourceRows++; r.TargetRows++; }
-        public void Insert(object[] s) { r.OnlyInSource++; r.SourceRows++; if (ni++ < max) r.Samples.Add(new RowSample { Kind = "insert", Id = Id(s), Source = D(s) }); }
-        public void Delete(object[] t) { r.OnlyInTarget++; r.TargetRows++; if (nd++ < max) r.Samples.Add(new RowSample { Kind = "delete", Id = Id(t), Target = D(t) }); }
-        public void Update(object[] s, object[] t, int[] d) { r.Different++; r.SourceRows++; r.TargetRows++; if (nu++ < max) r.Samples.Add(new RowSample { Kind = "update", Id = Id(s), Source = D(s), Target = D(t), DiffCols = d }); }
+        public void Insert(object[] s) { F("i", s, null); r.OnlyInSource++; r.SourceRows++; if (ni++ < max) r.Samples.Add(new RowSample { Kind = "insert", Id = Id(s), Source = D(s) }); }
+        public void Delete(object[] t) { F("d", null, t); r.OnlyInTarget++; r.TargetRows++; if (nd++ < max) r.Samples.Add(new RowSample { Kind = "delete", Id = Id(t), Target = D(t) }); }
+        public void Update(object[] s, object[] t, int[] d) { F("u", s, t); r.Different++; r.SourceRows++; r.TargetRows++; if (nu++ < max) r.Samples.Add(new RowSample { Kind = "update", Id = Id(s), Source = D(s), Target = D(t), DiffCols = d }); }
     }
 
     class ScriptSink : IRowSink, IDisposable
@@ -765,7 +887,8 @@ public static class DataComparer
 
         string Lit(object v, int i) => SqlValue.Literal(v, sp.TCols[i]);
         string Where(object[] row) => string.Join(" AND ", sp.KeyIdx.Select(i => $"{Ddl.Q(sp.TCols[i].Name)} = {Lit(row[i], i)}"));
-        string WhereP() => string.Join(" AND ", sp.KeyIdx.Select(i => $"{Ddl.Q(sp.TCols[i].Name)} = @{{{i + 10000}}}"));
+        string WhereP(object[] t) => string.Join(" AND ", sp.KeyIdx.Select(i => t[i] == null ? $"{Ddl.Q(sp.TCols[i].Name)} IS NULL" : $"{Ddl.Q(sp.TCols[i].Name)} = @{{{i + 10000}}}"));
+        IEnumerable<(int, object)> KeyVals(object[] t) => sp.KeyIdx.Where(i => t[i] != null).Select(i => (i + 10000, t[i]));
 
         /// <summary>
         /// Câu lệnh tham số hóa qua sp_executesql để SQL Server tái sử dụng execution plan
@@ -808,19 +931,19 @@ public static class DataComparer
             var set = d.Where(i => !sp.KeyIdx.Contains(i) && !sp.TCols[i].IsIdentity).ToList();
             if (set.Count == 0) return; // chỉ khác trailing-space/case ở khóa
             Updates++;
-            wu.WriteLine(Param($"UPDATE {sp.FullName} SET {string.Join(", ", set.Select(i => $"{Ddl.Q(sp.TCols[i].Name)} = @{{{i}}}"))} WHERE {WhereP()}",
-                set.Select(i => (i, s[i])).Concat(sp.KeyIdx.Select(i => (i + 10000, t[i]))).ToList()));
+            wu.WriteLine(Param($"UPDATE {sp.FullName} SET {string.Join(", ", set.Select(i => $"{Ddl.Q(sp.TCols[i].Name)} = @{{{i}}}"))} WHERE {WhereP(t)}",
+                set.Select(i => (i, s[i])).Concat(KeyVals(t)).ToList()));
             wu.WriteLine("\u0001");
         }
         public void Delete(object[] t)
         {
             if (!o.SyncDeletes) return;
             Deletes++;
-            wd.WriteLine(Param($"DELETE FROM {sp.FullName} WHERE {WhereP()}", sp.KeyIdx.Select(i => (i + 10000, t[i])).ToList()));
+            wd.WriteLine(Param($"DELETE FROM {sp.FullName} WHERE {WhereP(t)}", KeyVals(t).ToList()));
             wd.WriteLine("\u0001");
         }
 
-        public async Task<long> FlushToAsync(StreamWriter w, decimal? reseed, CancellationToken ct)
+        public async Task<long> FlushToAsync(StreamWriter w, string reseed, CancellationToken ct)
         {
             FlushInsert();
             wi.Flush(); wu.Flush(); wd.Flush();
@@ -851,7 +974,8 @@ public static class DataComparer
             if (reseed != null)
             {
                 await w.WriteLineAsync("-- đồng bộ giá trị IDENTITY hiện tại theo Source");
-                await w.WriteLineAsync($"DBCC CHECKIDENT (N'{sp.FullName.Replace("'", "''")}', RESEED, {reseed.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)}) WITH NO_INFOMSGS;");
+                await w.WriteLineAsync("GO");
+                await w.WriteLineAsync(reseed);
             }
             await w.WriteLineAsync("GO");
             return Inserts + Updates + Deletes;
